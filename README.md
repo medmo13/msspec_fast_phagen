@@ -4,6 +4,7 @@
 
 <p align="center">
 [![Documentation](https://img.shields.io/badge/Docs-MkDocs_Material-indigo?logo=materialformkdocs)](https://medmo13.github.io/msspec_fast_phagen/)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25308821.svg)](https://doi.org/10.5281/zenodo.25308821)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![CUDA + OpenMP](https://img.shields.io/badge/Backend-OpenMP%20%2B%20CUDA-76B900?logo=nvidia)](docs/methods.md)
 [![Multi-Precision](https://img.shields.io/badge/Precision-Double%20%7C%20Mixed%20%7C%20Single-teal)](docs/usage.md)
@@ -86,6 +87,7 @@ python tests/validate_phagen_materials_and_plots.py
 @software{benaissa_msspec_fast_phagen,
   author  = {Benaissa, Mohammed},
   title   = {{MsSpec Fast PHAGEN}: OpenMP & CUDA Accelerated Muffin-Tin Potential and Scattering T-Matrix Solver},
+  doi     = {10.5281/zenodo.25308821},
   url     = {https://github.com/medmo13/msspec_fast_phagen},
   license = {GPL-3.0-or-later}
 }
