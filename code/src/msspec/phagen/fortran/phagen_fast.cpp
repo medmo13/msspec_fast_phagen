@@ -2218,6 +2218,10 @@ extern "C" int phagen_molpot_cheb_enabled(void) {
     return env_is_false("MSSPEC_PHAGEN_MOLPOT_CHEB") ? 0 : 1;
 }
 
+extern "C" int phagen_molpot_z3_enabled(void) {
+    return env_is_false("MSSPEC_PHAGEN_MOLPOT_Z3") ? 0 : 1;
+}
+
 extern "C" int phagen_csr_prune_enabled(void) {
     return env_is_false("MSSPEC_PHAGEN_CSR_PRUNE") ? 0 : 1;
 }
@@ -4419,6 +4423,7 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
     std::vector<double> gamma_env(static_cast<size_t>(n_envs) * 441, 0.0);
 
     const bool use_molpot_cheb_global = phagen_molpot_cheb_enabled() != 0;
+    const bool use_molpot_z3_global = phagen_molpot_z3_enabled() != 0;
 
     auto eval_molpot_env_cpu = [&](int e) {
         const SpeciesData &spa = species[env_sp[e]];
@@ -4535,10 +4540,12 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
             float acc_zp_f[448]{};
             float acc_rt_f[448]{};
             double diff_slope[442]{};
+            double diff_const[442]{};
             for (int k = off; k < z1e; ++k) {
                 const SpeciesData &spb = species[nbr_sp[k]];
                 const double d = nbr_dist[k];
-                if (cheb_active && d >= 1.4 * r_max_a && d <= spb.r_z1_cut && d + r_max_a <= spb.rad[439]) {
+                if (cheb_active && d >= 1.4 * r_max_a && d + r_max_a <= spb.rad[439] &&
+                    (use_molpot_z3_global || d <= spb.r_z1_cut)) {
                     far_ks.push_back(k);
                     continue;
                 }
@@ -4598,6 +4605,30 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
             for (int k = z1e; k < end; ++k) {
                 const SpeciesData &spb = species[nbr_sp[k]];
                 const double d = nbr_dist[k];
+                if (use_molpot_z3_global && d - r_max_a >= spb.r_z1_cut && imax > 1) {
+                    const double mult_d = static_cast<double>(nbr_mult[k]);
+                    const double delta440 = spb.snlo_rv[440] - spb.snlo_rv[439];
+                    const double s_full = spb.c_rv * mult_d / d;
+                    const double s_half = 0.5 * s_full;
+                    const double c_off = (mult_d / (2.0 * d)) * (delta440 + spb.c_rv * (spb.rad[439] - d));
+                    if (d <= spb.rad[439]) {
+                        const int j_cut = static_cast<int>(
+                            std::upper_bound(spa.rad.begin() + 1, spa.rad.begin() + imax, spb.rad[439] - d) - spa.rad.begin());
+                        diff_slope[1] += s_full;
+                        if (j_cut < imax) {
+                            diff_slope[j_cut] -= s_half;
+                            diff_const[j_cut] += c_off;
+                        }
+                    } else {
+                        const int j_lo = static_cast<int>(
+                            std::lower_bound(spa.rad.begin() + 1, spa.rad.begin() + imax, d - spb.rad[439]) - spa.rad.begin());
+                        if (j_lo < imax) {
+                            diff_slope[j_lo] += s_half;
+                            diff_const[j_lo] += c_off;
+                        }
+                    }
+                    continue;
+                }
                 const float df = static_cast<float>(d);
                 const float pref_f = static_cast<float>(static_cast<double>(nbr_mult[k]) / (2.0 * d));
                 const float *brad_f = spb.rad_f.data();
@@ -4659,10 +4690,12 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
             rt[0] = spa.ro[0];
             const double ts = env_tail_slope[e];
             double cur_slope = ts;
+            double cur_const = 0.0;
             for (int j = 1; j < imax; ++j) {
                 cur_slope += diff_slope[j];
+                cur_const += diff_const[j];
                 double rj = spa.rad[j];
-                zp[j] = static_cast<double>(acc_zp_f[j]) + cur_slope * rj + spa.rv[j];
+                zp[j] = static_cast<double>(acc_zp_f[j]) + cur_slope * rj + cur_const + spa.rv[j];
                 rt[j] = static_cast<double>(acc_rt_f[j]) * rj + spa.ro[j];
             }
             return;
@@ -4671,6 +4704,7 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
         double acc_zp[441]{};
         double acc_rt[441]{};
         double diff_slope[442]{};
+        double diff_const[442]{};
 
         auto eval_z1_direct_f64 = [&](int k) {
             const SpeciesData &spb = species[nbr_sp[k]];
@@ -4770,7 +4804,8 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
         for (int k = off; k < z1e; ++k) {
             const SpeciesData &spb = species[nbr_sp[k]];
             const double d = nbr_dist[k];
-            if (cheb_active && d >= 1.4 * r_max_a && d <= spb.r_z1_cut && d + r_max_a <= spb.rad[439]) {
+            if (cheb_active && d >= 1.4 * r_max_a && d + r_max_a <= spb.rad[439] &&
+                (use_molpot_z3_global || d <= spb.r_z1_cut)) {
                 far_ks.push_back(k);
                 continue;
             }
@@ -4836,6 +4871,30 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
         for (int k = z1e; k < end; ++k) {
             const SpeciesData &spb = species[nbr_sp[k]];
             const double d = nbr_dist[k];
+            if (use_molpot_z3_global && d - r_max_a >= spb.r_z1_cut && imax > 1) {
+                const double mult_d = static_cast<double>(nbr_mult[k]);
+                const double delta440 = spb.snlo_rv[440] - spb.snlo_rv[439];
+                const double s_full = spb.c_rv * mult_d / d;
+                const double s_half = 0.5 * s_full;
+                const double c_off = (mult_d / (2.0 * d)) * (delta440 + spb.c_rv * (spb.rad[439] - d));
+                if (d <= spb.rad[439]) {
+                    const int j_cut = static_cast<int>(
+                        std::upper_bound(spa.rad.begin() + 1, spa.rad.begin() + imax, spb.rad[439] - d) - spa.rad.begin());
+                    diff_slope[1] += s_full;
+                    if (j_cut < imax) {
+                        diff_slope[j_cut] -= s_half;
+                        diff_const[j_cut] += c_off;
+                    }
+                } else {
+                    const int j_lo = static_cast<int>(
+                        std::lower_bound(spa.rad.begin() + 1, spa.rad.begin() + imax, d - spb.rad[439]) - spa.rad.begin());
+                    if (j_lo < imax) {
+                        diff_slope[j_lo] += s_half;
+                        diff_const[j_lo] += c_off;
+                    }
+                }
+                continue;
+            }
             const double pref = static_cast<double>(nbr_mult[k]) / (2.0 * d);
             const double *brad = spb.rad.data();
             const double *brv = spb.snlo_rv.data();
@@ -4910,10 +4969,12 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
         rt[0] = spa.ro[0];
         const double ts = env_tail_slope[e];
         double cur_slope = ts;
+        double cur_const = 0.0;
         for (int j = 1; j < imax; ++j) {
             cur_slope += diff_slope[j];
+            cur_const += diff_const[j];
             double rj = spa.rad[j];
-            zp[j] = acc_zp[j] + cur_slope * rj + spa.rv[j];
+            zp[j] = acc_zp[j] + cur_slope * rj + cur_const + spa.rv[j];
             rt[j] = acc_rt[j] * rj + spa.ro[j];
         }
     };

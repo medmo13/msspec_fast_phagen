@@ -349,6 +349,7 @@ struct SpMolpotMeta {
     double r439;
     double c_rv;
     double r_z1_cut;
+    double snlo_rv_439;
     double snlo_rv_440;
     double snlo_roq_440;
     float r1_f;
@@ -370,6 +371,18 @@ __device__ __forceinline__ int find_j_start_rad_d(const double* __restrict__ rad
     while (lo < hi) {
         const int mid = (lo + hi) >> 1;
         if (rad_a[mid] > r_tail) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo;
+}
+
+__device__ __forceinline__ int find_j_ge_rad_d(const double* __restrict__ rad_a, int imax, double x) {
+    if (x <= 0.0 || imax <= 1) return 1;
+    if (x > rad_a[imax - 1]) return imax;
+    int lo = 1, hi = imax;
+    while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (rad_a[mid] >= x) hi = mid;
         else lo = mid + 1;
     }
     return lo;
@@ -529,6 +542,7 @@ __device__ __forceinline__ void device_minterp_pair_hybrid(
 __global__ void kernel_molpot_fp64(
     int n_species,
     int use_molpot_cheb,
+    int use_molpot_z3,
     const SpMolpotMeta* __restrict__ sp_meta,
     const double* __restrict__ sp_rad,
     const double* __restrict__ sp_rv,
@@ -566,7 +580,8 @@ __global__ void kernel_molpot_fp64(
     double* sh_rad_a = sh_roq_int + static_cast<size_t>(s_tile_cap) * 441;
     double* sh_nbr_dist = sh_rad_a + 441;
     double* sh_diff_slope = sh_nbr_dist + kMolpotNbrTile;
-    double* sh_cheb_rv = sh_diff_slope + 442;
+    double* sh_diff_const = sh_diff_slope + 442;
+    double* sh_cheb_rv = sh_diff_const + 442;
     double* sh_cheb_ro = sh_cheb_rv + kMolpotChebM;
     double* sh_cheb_crv = sh_cheb_ro + kMolpotChebM;
     double* sh_cheb_cro = sh_cheb_crv + kMolpotChebM;
@@ -582,6 +597,7 @@ __global__ void kernel_molpot_fp64(
     }
     for (int e = tid; e < 442; e += bdim) {
         sh_diff_slope[e] = 0.0;
+        sh_diff_const[e] = 0.0;
     }
     if (tid < kMolpotChebM) {
         sh_cheb_rv[tid] = 0.0;
@@ -605,6 +621,11 @@ __global__ void kernel_molpot_fp64(
     const bool active_1 = (j1 >= 1 && j1 < imax);
     const int warp_max_j0 = tid | 31;
     const int warp_max_j1 = (tid + bdim) | 31;
+    const int cheb_lanes = bdim / kMolpotChebM;
+    const int cheb_threads = cheb_lanes * kMolpotChebM;
+    const int my_m = (tid < cheb_threads) ? (tid % kMolpotChebM) : 0;
+    const int my_lane = tid / kMolpotChebM;
+    double reg_cheb_rv = 0.0, reg_cheb_ro = 0.0;
 
     for (int s0 = 0; s0 < n_species; s0 += s_tile_cap) {
         const int s_cnt = min(s_tile_cap, n_species - s0);
@@ -633,7 +654,9 @@ __global__ void kernel_molpot_fp64(
                 int js = 1;
                 if (sp_b >= s0 && sp_b < s0 + s_cnt) {
                     const SpMolpotMeta m = sp_meta[sp_b];
-                    if (cheb_active && ap >= 1.4 * r_max_a && ap <= m.r_z1_cut && ap + r_max_a <= m.r439) {
+                    const bool in_cheb_z1 = cheb_active && (ap >= 1.4 * r_max_a) && (ap + r_max_a <= m.r439) &&
+                                            ((use_molpot_z3 != 0) || (ap <= m.r_z1_cut));
+                    if (in_cheb_z1) {
                         js = imax;
                         const int fslot = atomicAdd(sh_far_cnt, 1);
                         sh_far_idx[fslot] = tid;
@@ -652,22 +675,41 @@ __global__ void kernel_molpot_fp64(
 
             const int n_far_tile = *sh_far_cnt;
             if (n_far_tile > 0) {
-                const int total_w = n_far_tile * kMolpotChebM;
-                for (int w = tid; w < total_w; w += bdim) {
-                    const int f = w / kMolpotChebM;
-                    const int m_node = w - f * kMolpotChebM;
-                    const int t = sh_far_idx[f];
-                    const int sp_b = sh_nbr_sp[t];
-                    const int s_off = (sp_b - s0) * 441;
-                    const SpMolpotMeta m = sp_meta[sp_b];
-                    const double ap = sh_nbr_dist[t];
-                    const double rm = r_max_a * c_molpot_rhat_d[m_node];
-                    double v1_rv, v1_ro, v2_rv, v2_ro;
-                    device_minterp_pair_f64(ap + rm, sh_rad + s_off, sh_rv_int + s_off, sh_roq_int + s_off, m.inv_r1, m.inv_40r1, true, v1_rv, v1_ro);
-                    device_minterp_pair_f64(fabs(ap - rm), sh_rad + s_off, sh_rv_int + s_off, sh_roq_int + s_off, m.inv_r1, m.inv_40r1, true, v2_rv, v2_ro);
-                    const double weight = (static_cast<double>(sh_nbr_mult[t]) / (2.0 * ap)) / rm;
-                    atomicAdd(&sh_cheb_rv[m_node], weight * (v1_rv - v2_rv));
-                    atomicAdd(&sh_cheb_ro[m_node], weight * (v1_ro - v2_ro));
+                if (use_molpot_z3 != 0) {
+                    if (tid < cheb_threads) {
+                        const double rm = r_max_a * c_molpot_rhat_d[my_m];
+                        for (int f = my_lane; f < n_far_tile; f += cheb_lanes) {
+                            const int t = sh_far_idx[f];
+                            const int sp_b = sh_nbr_sp[t];
+                            const int s_off = (sp_b - s0) * 441;
+                            const SpMolpotMeta m = sp_meta[sp_b];
+                            const double ap = sh_nbr_dist[t];
+                            double v1_rv, v1_ro, v2_rv, v2_ro;
+                            device_minterp_pair_f64(ap + rm, sh_rad + s_off, sh_rv_int + s_off, sh_roq_int + s_off, m.inv_r1, m.inv_40r1, true, v1_rv, v1_ro);
+                            device_minterp_pair_f64(fabs(ap - rm), sh_rad + s_off, sh_rv_int + s_off, sh_roq_int + s_off, m.inv_r1, m.inv_40r1, true, v2_rv, v2_ro);
+                            const double weight = (static_cast<double>(sh_nbr_mult[t]) / (2.0 * ap)) / rm;
+                            reg_cheb_rv += weight * (v1_rv - v2_rv);
+                            reg_cheb_ro += weight * (v1_ro - v2_ro);
+                        }
+                    }
+                } else {
+                    const int total_w = n_far_tile * kMolpotChebM;
+                    for (int w = tid; w < total_w; w += bdim) {
+                        const int f = w / kMolpotChebM;
+                        const int m_node = w - f * kMolpotChebM;
+                        const int t = sh_far_idx[f];
+                        const int sp_b = sh_nbr_sp[t];
+                        const int s_off = (sp_b - s0) * 441;
+                        const SpMolpotMeta m = sp_meta[sp_b];
+                        const double ap = sh_nbr_dist[t];
+                        const double rm = r_max_a * c_molpot_rhat_d[m_node];
+                        double v1_rv, v1_ro, v2_rv, v2_ro;
+                        device_minterp_pair_f64(ap + rm, sh_rad + s_off, sh_rv_int + s_off, sh_roq_int + s_off, m.inv_r1, m.inv_40r1, true, v1_rv, v1_ro);
+                        device_minterp_pair_f64(fabs(ap - rm), sh_rad + s_off, sh_rv_int + s_off, sh_roq_int + s_off, m.inv_r1, m.inv_40r1, true, v2_rv, v2_ro);
+                        const double weight = (static_cast<double>(sh_nbr_mult[t]) / (2.0 * ap)) / rm;
+                        atomicAdd(&sh_cheb_rv[m_node], weight * (v1_rv - v2_rv));
+                        atomicAdd(&sh_cheb_ro[m_node], weight * (v1_ro - v2_ro));
+                    }
                 }
                 if (tid == 0) *sh_has_far = 1;
             }
@@ -717,13 +759,35 @@ __global__ void kernel_molpot_fp64(
                 int js = 1;
                 if (sp_b >= s0 && sp_b < s0 + s_cnt) {
                     const SpMolpotMeta m = sp_meta[sp_b];
-                    const double r_tail = m.r439 - ap;
-                    if (r_tail > 0.0) {
-                        js = find_j_start_rad_d(sh_rad_a, imax, r_tail);
-                        if (js > 1 && m.c_rv != 0.0) {
-                            const double s = m.c_rv * static_cast<double>(mult) / ap;
-                            atomicAdd(&sh_diff_slope[1], s);
-                            atomicAdd(&sh_diff_slope[js], -s);
+                    if (use_molpot_z3 != 0 && ap - r_max_a >= m.r_z1_cut && imax > 1) {
+                        js = imax;
+                        const double delta440 = m.snlo_rv_440 - m.snlo_rv_439;
+                        const double s_full = m.c_rv * static_cast<double>(mult) / ap;
+                        const double s_half = 0.5 * s_full;
+                        const double c_off = (static_cast<double>(mult) / (2.0 * ap)) * (delta440 + m.c_rv * (m.r439 - ap));
+                        if (ap <= m.r439) {
+                            const int j_cut = find_j_start_rad_d(sh_rad_a, imax, m.r439 - ap);
+                            if (s_full != 0.0) atomicAdd(&sh_diff_slope[1], s_full);
+                            if (j_cut < imax) {
+                                if (s_half != 0.0) atomicAdd(&sh_diff_slope[j_cut], -s_half);
+                                if (c_off != 0.0) atomicAdd(&sh_diff_const[j_cut], c_off);
+                            }
+                        } else {
+                            const int j_lo = find_j_ge_rad_d(sh_rad_a, imax, ap - m.r439);
+                            if (j_lo < imax) {
+                                if (s_half != 0.0) atomicAdd(&sh_diff_slope[j_lo], s_half);
+                                if (c_off != 0.0) atomicAdd(&sh_diff_const[j_lo], c_off);
+                            }
+                        }
+                    } else {
+                        const double r_tail = m.r439 - ap;
+                        if (r_tail > 0.0) {
+                            js = find_j_start_rad_d(sh_rad_a, imax, r_tail);
+                            if (js > 1 && m.c_rv != 0.0) {
+                                const double s = m.c_rv * static_cast<double>(mult) / ap;
+                                atomicAdd(&sh_diff_slope[1], s);
+                                atomicAdd(&sh_diff_slope[js], -s);
+                            }
                         }
                     }
                 }
@@ -759,6 +823,14 @@ __global__ void kernel_molpot_fp64(
         }
     }
 
+    if (use_molpot_z3 != 0 && *sh_has_far != 0) {
+        if (tid < cheb_threads) {
+            if (reg_cheb_rv != 0.0) atomicAdd(&sh_cheb_rv[my_m], reg_cheb_rv);
+            if (reg_cheb_ro != 0.0) atomicAdd(&sh_cheb_ro[my_m], reg_cheb_ro);
+        }
+        __syncthreads();
+    }
+
     if (*sh_has_far != 0) {
         if (tid < kMolpotChebM) {
             double arv = 0.0, aro = 0.0;
@@ -787,9 +859,12 @@ __global__ void kernel_molpot_fp64(
 
     if (tid == 0) {
         double cur = tail_slope;
+        double cur_c = 0.0;
         for (int j = 1; j < imax; ++j) {
             cur += sh_diff_slope[j];
             sh_diff_slope[j] = cur;
+            cur_c += sh_diff_const[j];
+            sh_diff_const[j] = cur_c;
         }
     }
     __syncthreads();
@@ -801,7 +876,7 @@ __global__ void kernel_molpot_fp64(
             out_zpalph[out_base] = (imax > 0) ? __ldg(&sp_rv[sp_base]) : 0.0;
             out_rototl[out_base] = (imax > 0) ? __ldg(&sp_ro[sp_base]) : 0.0;
         } else if (j0 < imax) {
-            out_zpalph[out_base + j0] = acc_rv_0 + sh_diff_slope[j0] * r_j0 + __ldg(&sp_rv[sp_base + j0]);
+            out_zpalph[out_base + j0] = acc_rv_0 + sh_diff_slope[j0] * r_j0 + sh_diff_const[j0] + __ldg(&sp_rv[sp_base + j0]);
             out_rototl[out_base + j0] = acc_ro_0 * r_j0 + __ldg(&sp_ro[sp_base + j0]);
         } else {
             out_zpalph[out_base + j0] = 0.0;
@@ -810,7 +885,7 @@ __global__ void kernel_molpot_fp64(
     }
     if (j1 < 441) {
         if (j1 < imax) {
-            out_zpalph[out_base + j1] = acc_rv_1 + sh_diff_slope[j1] * r_j1 + __ldg(&sp_rv[sp_base + j1]);
+            out_zpalph[out_base + j1] = acc_rv_1 + sh_diff_slope[j1] * r_j1 + sh_diff_const[j1] + __ldg(&sp_rv[sp_base + j1]);
             out_rototl[out_base + j1] = acc_ro_1 * r_j1 + __ldg(&sp_ro[sp_base + j1]);
         } else {
             out_zpalph[out_base + j1] = 0.0;
@@ -822,6 +897,7 @@ __global__ void kernel_molpot_fp64(
 __global__ void kernel_molpot_hybrid(
     int n_species,
     int use_molpot_cheb,
+    int use_molpot_z3,
     const SpMolpotMeta* __restrict__ sp_meta,
     const double* __restrict__ sp_rad,
     const double* __restrict__ sp_xref,
@@ -877,7 +953,8 @@ __global__ void kernel_molpot_hybrid(
     double* sh_nbr_dist = sh_rad_a + 441;
     double* sh_nbr_pref = sh_nbr_dist + kMolpotNbrTile;
     double* sh_diff_slope = sh_nbr_pref + kMolpotNbrTile;
-    double* sh_cheb_rv = sh_diff_slope + 442;
+    double* sh_diff_const = sh_diff_slope + 442;
+    double* sh_cheb_rv = sh_diff_const + 442;
     double* sh_cheb_ro = sh_cheb_rv + kMolpotChebM;
     double* sh_cheb_crv = sh_cheb_ro + kMolpotChebM;
     double* sh_cheb_cro = sh_cheb_crv + kMolpotChebM;
@@ -898,6 +975,7 @@ __global__ void kernel_molpot_hybrid(
     }
     for (int e = tid; e < 442; e += bdim) {
         sh_diff_slope[e] = 0.0;
+        sh_diff_const[e] = 0.0;
     }
     if (tid < kMolpotChebM) {
         sh_cheb_rv[tid] = 0.0;
@@ -921,6 +999,11 @@ __global__ void kernel_molpot_hybrid(
     const bool active_1 = (j1 >= 1 && j1 < imax);
     const int warp_max_j0 = tid | 31;
     const int warp_max_j1 = (tid + bdim) | 31;
+    const int cheb_lanes = bdim / kMolpotChebM;
+    const int cheb_threads = cheb_lanes * kMolpotChebM;
+    const int my_m = (tid < cheb_threads) ? (tid % kMolpotChebM) : 0;
+    const int my_lane = tid / kMolpotChebM;
+    double reg_cheb_rv = 0.0, reg_cheb_ro = 0.0;
 
     for (int s0 = 0; s0 < n_species; s0 += s_tile_cap) {
         const int s_cnt = min(s_tile_cap, n_species - s0);
@@ -956,7 +1039,9 @@ __global__ void kernel_molpot_hybrid(
                 int js = 1;
                 if (sp_b >= s0 && sp_b < s0 + s_cnt) {
                     const SpMolpotMeta m = sp_meta[sp_b];
-                    if (cheb_active && ap >= 1.4 * r_max_a && ap <= m.r_z1_cut && ap + r_max_a <= m.r439) {
+                    const bool in_cheb_z1 = cheb_active && (ap >= 1.4 * r_max_a) && (ap + r_max_a <= m.r439) &&
+                                            ((use_molpot_z3 != 0) || (ap <= m.r_z1_cut));
+                    if (in_cheb_z1) {
                         js = imax;
                         const int fslot = atomicAdd(sh_far_cnt, 1);
                         sh_far_idx[fslot] = tid;
@@ -975,30 +1060,57 @@ __global__ void kernel_molpot_hybrid(
 
             const int n_far_tile = *sh_far_cnt;
             if (n_far_tile > 0) {
-                const int total_w = n_far_tile * kMolpotChebM;
-                for (int w = tid; w < total_w; w += bdim) {
-                    const int f = w / kMolpotChebM;
-                    const int m_node = w - f * kMolpotChebM;
-                    const int t = sh_far_idx[f];
-                    const int sp_b = sh_nbr_sp[t];
-                    const int s_off = (sp_b - s0) * 441;
-                    const SpMolpotMeta m = sp_meta[sp_b];
-                    const double ap = sh_nbr_dist[t];
-                    const double rm = r_max_a * c_molpot_rhat_d[m_node];
-                    double v1_rv, v1_ro, v2_rv, v2_ro;
-                    device_minterp_pair_hybrid(
-                        ap + rm, sh_rad + s_off, sh_xref + s_off, sh_rv_a0 + s_off, sh_roq_a0 + s_off,
-                        sh_rv_a1_f + s_off, sh_rv_a2_f + s_off, sh_rv_a3_f + s_off,
-                        sh_roq_a1_f + s_off, sh_roq_a2_f + s_off, sh_roq_a3_f + s_off,
-                        m, true, v1_rv, v1_ro);
-                    device_minterp_pair_hybrid(
-                        ap - rm, sh_rad + s_off, sh_xref + s_off, sh_rv_a0 + s_off, sh_roq_a0 + s_off,
-                        sh_rv_a1_f + s_off, sh_rv_a2_f + s_off, sh_rv_a3_f + s_off,
-                        sh_roq_a1_f + s_off, sh_roq_a2_f + s_off, sh_roq_a3_f + s_off,
-                        m, true, v2_rv, v2_ro);
-                    const double weight = sh_nbr_pref[t] / rm;
-                    atomicAdd(&sh_cheb_rv[m_node], weight * (v1_rv - v2_rv));
-                    atomicAdd(&sh_cheb_ro[m_node], weight * (v1_ro - v2_ro));
+                if (use_molpot_z3 != 0) {
+                    if (tid < cheb_threads) {
+                        const double rm = r_max_a * c_molpot_rhat_d[my_m];
+                        for (int f = my_lane; f < n_far_tile; f += cheb_lanes) {
+                            const int t = sh_far_idx[f];
+                            const int sp_b = sh_nbr_sp[t];
+                            const int s_off = (sp_b - s0) * 441;
+                            const SpMolpotMeta m = sp_meta[sp_b];
+                            const double ap = sh_nbr_dist[t];
+                            double v1_rv, v1_ro, v2_rv, v2_ro;
+                            device_minterp_pair_hybrid(
+                                ap + rm, sh_rad + s_off, sh_xref + s_off, sh_rv_a0 + s_off, sh_roq_a0 + s_off,
+                                sh_rv_a1_f + s_off, sh_rv_a2_f + s_off, sh_rv_a3_f + s_off,
+                                sh_roq_a1_f + s_off, sh_roq_a2_f + s_off, sh_roq_a3_f + s_off,
+                                m, true, v1_rv, v1_ro);
+                            device_minterp_pair_hybrid(
+                                ap - rm, sh_rad + s_off, sh_xref + s_off, sh_rv_a0 + s_off, sh_roq_a0 + s_off,
+                                sh_rv_a1_f + s_off, sh_rv_a2_f + s_off, sh_rv_a3_f + s_off,
+                                sh_roq_a1_f + s_off, sh_roq_a2_f + s_off, sh_roq_a3_f + s_off,
+                                m, true, v2_rv, v2_ro);
+                            const double weight = sh_nbr_pref[t] / rm;
+                            reg_cheb_rv += weight * (v1_rv - v2_rv);
+                            reg_cheb_ro += weight * (v1_ro - v2_ro);
+                        }
+                    }
+                } else {
+                    const int total_w = n_far_tile * kMolpotChebM;
+                    for (int w = tid; w < total_w; w += bdim) {
+                        const int f = w / kMolpotChebM;
+                        const int m_node = w - f * kMolpotChebM;
+                        const int t = sh_far_idx[f];
+                        const int sp_b = sh_nbr_sp[t];
+                        const int s_off = (sp_b - s0) * 441;
+                        const SpMolpotMeta m = sp_meta[sp_b];
+                        const double ap = sh_nbr_dist[t];
+                        const double rm = r_max_a * c_molpot_rhat_d[m_node];
+                        double v1_rv, v1_ro, v2_rv, v2_ro;
+                        device_minterp_pair_hybrid(
+                            ap + rm, sh_rad + s_off, sh_xref + s_off, sh_rv_a0 + s_off, sh_roq_a0 + s_off,
+                            sh_rv_a1_f + s_off, sh_rv_a2_f + s_off, sh_rv_a3_f + s_off,
+                            sh_roq_a1_f + s_off, sh_roq_a2_f + s_off, sh_roq_a3_f + s_off,
+                            m, true, v1_rv, v1_ro);
+                        device_minterp_pair_hybrid(
+                            ap - rm, sh_rad + s_off, sh_xref + s_off, sh_rv_a0 + s_off, sh_roq_a0 + s_off,
+                            sh_rv_a1_f + s_off, sh_rv_a2_f + s_off, sh_rv_a3_f + s_off,
+                            sh_roq_a1_f + s_off, sh_roq_a2_f + s_off, sh_roq_a3_f + s_off,
+                            m, true, v2_rv, v2_ro);
+                        const double weight = sh_nbr_pref[t] / rm;
+                        atomicAdd(&sh_cheb_rv[m_node], weight * (v1_rv - v2_rv));
+                        atomicAdd(&sh_cheb_ro[m_node], weight * (v1_ro - v2_ro));
+                    }
                 }
                 if (tid == 0) *sh_has_far = 1;
             }
@@ -1061,13 +1173,35 @@ __global__ void kernel_molpot_hybrid(
                 int js = 1;
                 if (sp_b >= s0 && sp_b < s0 + s_cnt) {
                     const SpMolpotMeta m = sp_meta[sp_b];
-                    const double r_tail = m.r439 - ap;
-                    if (r_tail > 0.0) {
-                        js = find_j_start_rad_d(sh_rad_a, imax, r_tail);
-                        if (js > 1 && m.c_rv != 0.0) {
-                            const double s = m.c_rv * static_cast<double>(mult) / ap;
-                            atomicAdd(&sh_diff_slope[1], s);
-                            atomicAdd(&sh_diff_slope[js], -s);
+                    if (use_molpot_z3 != 0 && ap - r_max_a >= m.r_z1_cut && imax > 1) {
+                        js = imax;
+                        const double delta440 = m.snlo_rv_440 - m.snlo_rv_439;
+                        const double s_full = m.c_rv * static_cast<double>(mult) / ap;
+                        const double s_half = 0.5 * s_full;
+                        const double c_off = (static_cast<double>(mult) / (2.0 * ap)) * (delta440 + m.c_rv * (m.r439 - ap));
+                        if (ap <= m.r439) {
+                            const int j_cut = find_j_start_rad_d(sh_rad_a, imax, m.r439 - ap);
+                            if (s_full != 0.0) atomicAdd(&sh_diff_slope[1], s_full);
+                            if (j_cut < imax) {
+                                if (s_half != 0.0) atomicAdd(&sh_diff_slope[j_cut], -s_half);
+                                if (c_off != 0.0) atomicAdd(&sh_diff_const[j_cut], c_off);
+                            }
+                        } else {
+                            const int j_lo = find_j_ge_rad_d(sh_rad_a, imax, ap - m.r439);
+                            if (j_lo < imax) {
+                                if (s_half != 0.0) atomicAdd(&sh_diff_slope[j_lo], s_half);
+                                if (c_off != 0.0) atomicAdd(&sh_diff_const[j_lo], c_off);
+                            }
+                        }
+                    } else {
+                        const double r_tail = m.r439 - ap;
+                        if (r_tail > 0.0) {
+                            js = find_j_start_rad_d(sh_rad_a, imax, r_tail);
+                            if (js > 1 && m.c_rv != 0.0) {
+                                const double s = m.c_rv * static_cast<double>(mult) / ap;
+                                atomicAdd(&sh_diff_slope[1], s);
+                                atomicAdd(&sh_diff_slope[js], -s);
+                            }
                         }
                     }
                 }
@@ -1117,6 +1251,14 @@ __global__ void kernel_molpot_hybrid(
         }
     }
 
+    if (use_molpot_z3 != 0 && *sh_has_far != 0) {
+        if (tid < cheb_threads) {
+            if (reg_cheb_rv != 0.0) atomicAdd(&sh_cheb_rv[my_m], reg_cheb_rv);
+            if (reg_cheb_ro != 0.0) atomicAdd(&sh_cheb_ro[my_m], reg_cheb_ro);
+        }
+        __syncthreads();
+    }
+
     if (*sh_has_far != 0) {
         if (tid < kMolpotChebM) {
             double arv = 0.0, aro = 0.0;
@@ -1145,9 +1287,12 @@ __global__ void kernel_molpot_hybrid(
 
     if (tid == 0) {
         double cur = (split_id == 0) ? tail_slope : 0.0;
+        double cur_c = 0.0;
         for (int j = 1; j < imax; ++j) {
             cur += sh_diff_slope[j];
             sh_diff_slope[j] = cur;
+            cur_c += sh_diff_const[j];
+            sh_diff_const[j] = cur_c;
         }
     }
     __syncthreads();
@@ -1160,7 +1305,7 @@ __global__ void kernel_molpot_hybrid(
                 out_zpalph[out_base] = (imax > 0) ? __ldg(&sp_rv[sp_base]) : 0.0;
                 out_rototl[out_base] = (imax > 0) ? __ldg(&sp_ro[sp_base]) : 0.0;
             } else if (j0 < imax) {
-                out_zpalph[out_base + j0] = acc_rv_0 + sh_diff_slope[j0] * r_j0 + __ldg(&sp_rv[sp_base + j0]);
+                out_zpalph[out_base + j0] = acc_rv_0 + sh_diff_slope[j0] * r_j0 + sh_diff_const[j0] + __ldg(&sp_rv[sp_base + j0]);
                 out_rototl[out_base + j0] = acc_ro_0 * r_j0 + __ldg(&sp_ro[sp_base + j0]);
             } else {
                 out_zpalph[out_base + j0] = 0.0;
@@ -1169,7 +1314,7 @@ __global__ void kernel_molpot_hybrid(
         }
         if (j1 < 441) {
             if (j1 < imax) {
-                out_zpalph[out_base + j1] = acc_rv_1 + sh_diff_slope[j1] * r_j1 + __ldg(&sp_rv[sp_base + j1]);
+                out_zpalph[out_base + j1] = acc_rv_1 + sh_diff_slope[j1] * r_j1 + sh_diff_const[j1] + __ldg(&sp_rv[sp_base + j1]);
                 out_rototl[out_base + j1] = acc_ro_1 * r_j1 + __ldg(&sp_ro[sp_base + j1]);
             } else {
                 out_zpalph[out_base + j1] = 0.0;
@@ -1178,13 +1323,13 @@ __global__ void kernel_molpot_hybrid(
         }
     } else {
         if (j0 >= 1 && j0 < imax) {
-            const double dz = acc_rv_0 + sh_diff_slope[j0] * r_j0;
+            const double dz = acc_rv_0 + sh_diff_slope[j0] * r_j0 + sh_diff_const[j0];
             const double dr = acc_ro_0 * r_j0;
             if (dz != 0.0) atomicAdd(&out_zpalph[out_base + j0], dz);
             if (dr != 0.0) atomicAdd(&out_rototl[out_base + j0], dr);
         }
         if (j1 >= 1 && j1 < imax) {
-            const double dz = acc_rv_1 + sh_diff_slope[j1] * r_j1;
+            const double dz = acc_rv_1 + sh_diff_slope[j1] * r_j1 + sh_diff_const[j1];
             const double dr = acc_ro_1 * r_j1;
             if (dz != 0.0) atomicAdd(&out_zpalph[out_base + j1], dz);
             if (dr != 0.0) atomicAdd(&out_rototl[out_base + j1], dr);
@@ -1222,6 +1367,18 @@ __device__ __forceinline__ int find_j_start_rad_f(const float* __restrict__ rad_
     while (lo < hi) {
         const int mid = (lo + hi) >> 1;
         if (rad_a[mid] > r_tail) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo;
+}
+
+__device__ __forceinline__ int find_j_ge_rad_f(const float* __restrict__ rad_a, int imax, float x) {
+    if (x <= 0.0f || imax <= 1) return 1;
+    if (x > rad_a[imax - 1]) return imax;
+    int lo = 1, hi = imax;
+    while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (rad_a[mid] >= x) hi = mid;
         else lo = mid + 1;
     }
     return lo;
@@ -1373,6 +1530,7 @@ __device__ __forceinline__ void device_minterp_diff_fp32(
 __global__ void kernel_molpot_fp32(
     int n_species,
     int use_molpot_cheb,
+    int use_molpot_z3,
     const SpMolpotMeta* __restrict__ sp_meta,
     const float* __restrict__ sp_rad_f,
     const float* __restrict__ sp_xref_f,
@@ -1438,7 +1596,8 @@ __global__ void kernel_molpot_fp32(
     float* sh_nbr_dist_f = sh_rad_a_f + 441;
     float* sh_nbr_pref_f = sh_nbr_dist_f + kMolpotNbrTile;
     float* sh_diff_slope_f = sh_nbr_pref_f + kMolpotNbrTile;
-    int* sh_nbr_sp = reinterpret_cast<int*>(sh_diff_slope_f + 442);
+    float* sh_diff_const_f = sh_diff_slope_f + 442;
+    int* sh_nbr_sp = reinterpret_cast<int*>(sh_diff_const_f + 442);
     int* sh_nbr_jstart = sh_nbr_sp + kMolpotNbrTile;
     int* sh_far_idx = sh_nbr_jstart + kMolpotNbrTile;
     int* sh_far_cnt = sh_far_idx + kMolpotNbrTile;
@@ -1449,6 +1608,7 @@ __global__ void kernel_molpot_fp32(
     }
     for (int e = tid; e < 442; e += bdim) {
         sh_diff_slope_f[e] = 0.0f;
+        sh_diff_const_f[e] = 0.0f;
     }
     if (tid < kMolpotChebM) {
         sh_cheb_rv_d[tid] = 0.0;
@@ -1472,6 +1632,11 @@ __global__ void kernel_molpot_fp32(
     const bool active_1 = (j1 >= 1 && j1 < imax);
     const int warp_max_j0 = tid | 31;
     const int warp_max_j1 = (tid + bdim) | 31;
+    const int cheb_lanes = bdim / kMolpotChebM;
+    const int cheb_threads = cheb_lanes * kMolpotChebM;
+    const int my_m = (tid < cheb_threads) ? (tid % kMolpotChebM) : 0;
+    const int my_lane = tid / kMolpotChebM;
+    double reg_cheb_rv = 0.0, reg_cheb_ro = 0.0;
 
     for (int s0 = 0; s0 < n_species; s0 += s_tile_cap) {
         const int s_cnt = min(s_tile_cap, n_species - s0);
@@ -1507,7 +1672,9 @@ __global__ void kernel_molpot_fp32(
                 int js = 1;
                 if (sp_b >= s0 && sp_b < s0 + s_cnt) {
                     const SpMolpotMeta m = sp_meta[sp_b];
-                    if (cheb_active && ap_f >= 1.4f * r_max_a_f && ap_f <= m.r_z1_cut_f && ap_f + r_max_a_f <= m.r439_f) {
+                    const bool in_cheb_z1 = cheb_active && (ap_f >= 1.4f * r_max_a_f) && (ap_f + r_max_a_f <= m.r439_f) &&
+                                            ((use_molpot_z3 != 0) || (ap_f <= m.r_z1_cut_f));
+                    if (in_cheb_z1) {
                         js = imax;
                         const int fslot = atomicAdd(sh_far_cnt, 1);
                         sh_far_idx[fslot] = tid;
@@ -1526,25 +1693,47 @@ __global__ void kernel_molpot_fp32(
 
             const int n_far_tile = *sh_far_cnt;
             if (n_far_tile > 0) {
-                const int total_w = n_far_tile * kMolpotChebM;
-                for (int w = tid; w < total_w; w += bdim) {
-                    const int f = w / kMolpotChebM;
-                    const int m_node = w - f * kMolpotChebM;
-                    const int t = sh_far_idx[f];
-                    const int sp_b = sh_nbr_sp[t];
-                    const int s_off = (sp_b - s0) * 441;
-                    const SpMolpotMeta m = sp_meta[sp_b];
-                    const float ap = sh_nbr_dist_f[t];
-                    const float rm = r_max_a_f * c_molpot_rhat_f[m_node];
-                    float d_rv, d_ro;
-                    device_minterp_diff_fp32(
-                        ap, rm, sh_rad_f + s_off, sh_xref_f + s_off,
-                        sh_rv_a0_f + s_off, sh_rv_a1_f + s_off, sh_rv_a2_f + s_off, sh_rv_a3_f + s_off,
-                        sh_roq_a0_f + s_off, sh_roq_a1_f + s_off, sh_roq_a2_f + s_off, sh_roq_a3_f + s_off,
-                        m, true, d_rv, d_ro);
-                    const double weight_d = static_cast<double>(sh_nbr_pref_f[t]) / static_cast<double>(rm);
-                    atomicAdd(&sh_cheb_rv_d[m_node], weight_d * static_cast<double>(d_rv));
-                    atomicAdd(&sh_cheb_ro_d[m_node], weight_d * static_cast<double>(d_ro));
+                if (use_molpot_z3 != 0) {
+                    if (tid < cheb_threads) {
+                        const float rm = r_max_a_f * c_molpot_rhat_f[my_m];
+                        for (int f = my_lane; f < n_far_tile; f += cheb_lanes) {
+                            const int t = sh_far_idx[f];
+                            const int sp_b = sh_nbr_sp[t];
+                            const int s_off = (sp_b - s0) * 441;
+                            const SpMolpotMeta m = sp_meta[sp_b];
+                            const float ap = sh_nbr_dist_f[t];
+                            float d_rv, d_ro;
+                            device_minterp_diff_fp32(
+                                ap, rm, sh_rad_f + s_off, sh_xref_f + s_off,
+                                sh_rv_a0_f + s_off, sh_rv_a1_f + s_off, sh_rv_a2_f + s_off, sh_rv_a3_f + s_off,
+                                sh_roq_a0_f + s_off, sh_roq_a1_f + s_off, sh_roq_a2_f + s_off, sh_roq_a3_f + s_off,
+                                m, true, d_rv, d_ro);
+                            const double weight_d = static_cast<double>(sh_nbr_pref_f[t]) / static_cast<double>(rm);
+                            reg_cheb_rv += weight_d * static_cast<double>(d_rv);
+                            reg_cheb_ro += weight_d * static_cast<double>(d_ro);
+                        }
+                    }
+                } else {
+                    const int total_w = n_far_tile * kMolpotChebM;
+                    for (int w = tid; w < total_w; w += bdim) {
+                        const int f = w / kMolpotChebM;
+                        const int m_node = w - f * kMolpotChebM;
+                        const int t = sh_far_idx[f];
+                        const int sp_b = sh_nbr_sp[t];
+                        const int s_off = (sp_b - s0) * 441;
+                        const SpMolpotMeta m = sp_meta[sp_b];
+                        const float ap = sh_nbr_dist_f[t];
+                        const float rm = r_max_a_f * c_molpot_rhat_f[m_node];
+                        float d_rv, d_ro;
+                        device_minterp_diff_fp32(
+                            ap, rm, sh_rad_f + s_off, sh_xref_f + s_off,
+                            sh_rv_a0_f + s_off, sh_rv_a1_f + s_off, sh_rv_a2_f + s_off, sh_rv_a3_f + s_off,
+                            sh_roq_a0_f + s_off, sh_roq_a1_f + s_off, sh_roq_a2_f + s_off, sh_roq_a3_f + s_off,
+                            m, true, d_rv, d_ro);
+                        const double weight_d = static_cast<double>(sh_nbr_pref_f[t]) / static_cast<double>(rm);
+                        atomicAdd(&sh_cheb_rv_d[m_node], weight_d * static_cast<double>(d_rv));
+                        atomicAdd(&sh_cheb_ro_d[m_node], weight_d * static_cast<double>(d_ro));
+                    }
                 }
                 if (tid == 0) *sh_has_far = 1;
             }
@@ -1597,13 +1786,35 @@ __global__ void kernel_molpot_fp32(
                 int js = 1;
                 if (sp_b >= s0 && sp_b < s0 + s_cnt) {
                     const SpMolpotMeta m = sp_meta[sp_b];
-                    const float r_tail = m.r439_f - ap_f;
-                    if (r_tail > 0.0f) {
-                        js = find_j_start_rad_f(sh_rad_a_f, imax, r_tail);
-                        if (js > 1 && m.c_rv_f != 0.0f) {
-                            const float s = m.c_rv_f * static_cast<float>(mult) / ap_f;
-                            atomicAdd(&sh_diff_slope_f[1], s);
-                            atomicAdd(&sh_diff_slope_f[js], -s);
+                    if (use_molpot_z3 != 0 && ap_f - r_max_a_f >= m.r_z1_cut_f && imax > 1) {
+                        js = imax;
+                        const float delta440 = m.snlo_rv_440_f - m.snlo_rv_439_f;
+                        const float s_full = m.c_rv_f * static_cast<float>(mult) / ap_f;
+                        const float s_half = 0.5f * s_full;
+                        const float c_off = (static_cast<float>(mult) / (2.0f * ap_f)) * (delta440 + m.c_rv_f * (m.r439_f - ap_f));
+                        if (ap_f <= m.r439_f) {
+                            const int j_cut = find_j_start_rad_f(sh_rad_a_f, imax, m.r439_f - ap_f);
+                            if (s_full != 0.0f) atomicAdd(&sh_diff_slope_f[1], s_full);
+                            if (j_cut < imax) {
+                                if (s_half != 0.0f) atomicAdd(&sh_diff_slope_f[j_cut], -s_half);
+                                if (c_off != 0.0f) atomicAdd(&sh_diff_const_f[j_cut], c_off);
+                            }
+                        } else {
+                            const int j_lo = find_j_ge_rad_f(sh_rad_a_f, imax, ap_f - m.r439_f);
+                            if (j_lo < imax) {
+                                if (s_half != 0.0f) atomicAdd(&sh_diff_slope_f[j_lo], s_half);
+                                if (c_off != 0.0f) atomicAdd(&sh_diff_const_f[j_lo], c_off);
+                            }
+                        }
+                    } else {
+                        const float r_tail = m.r439_f - ap_f;
+                        if (r_tail > 0.0f) {
+                            js = find_j_start_rad_f(sh_rad_a_f, imax, r_tail);
+                            if (js > 1 && m.c_rv_f != 0.0f) {
+                                const float s = m.c_rv_f * static_cast<float>(mult) / ap_f;
+                                atomicAdd(&sh_diff_slope_f[1], s);
+                                atomicAdd(&sh_diff_slope_f[js], -s);
+                            }
                         }
                     }
                 }
@@ -1643,6 +1854,14 @@ __global__ void kernel_molpot_fp32(
         }
     }
 
+    if (use_molpot_z3 != 0 && *sh_has_far != 0) {
+        if (tid < cheb_threads) {
+            if (reg_cheb_rv != 0.0) atomicAdd(&sh_cheb_rv_d[my_m], reg_cheb_rv);
+            if (reg_cheb_ro != 0.0) atomicAdd(&sh_cheb_ro_d[my_m], reg_cheb_ro);
+        }
+        __syncthreads();
+    }
+
     if (*sh_has_far != 0) {
         if (tid < kMolpotChebM) {
             double arv = 0.0, aro = 0.0;
@@ -1674,9 +1893,12 @@ __global__ void kernel_molpot_fp32(
 
     if (tid == 0) {
         float cur = (split_id == 0) ? tail_slope_f : 0.0f;
+        float cur_c = 0.0f;
         for (int j = 1; j < imax; ++j) {
             cur += sh_diff_slope_f[j];
             sh_diff_slope_f[j] = cur;
+            cur_c += sh_diff_const_f[j];
+            sh_diff_const_f[j] = cur_c;
         }
     }
     __syncthreads();
@@ -1689,7 +1911,7 @@ __global__ void kernel_molpot_fp32(
                 out_zpalph[out_base] = (imax > 0) ? __ldg(&sp_rv[sp_base]) : 0.0;
                 out_rototl[out_base] = (imax > 0) ? __ldg(&sp_ro[sp_base]) : 0.0;
             } else if (j0 < imax) {
-                out_zpalph[out_base + j0] = static_cast<double>(fmaf(sh_diff_slope_f[j0], r_j0, acc_rv_0)) +
+                out_zpalph[out_base + j0] = static_cast<double>(fmaf(sh_diff_slope_f[j0], r_j0, acc_rv_0 + sh_diff_const_f[j0])) +
                                              __ldg(&sp_rv[sp_base + j0]);
                 out_rototl[out_base + j0] = static_cast<double>(acc_ro_0 * r_j0) + __ldg(&sp_ro[sp_base + j0]);
             } else {
@@ -1699,7 +1921,7 @@ __global__ void kernel_molpot_fp32(
         }
         if (j1 < 441) {
             if (j1 < imax) {
-                out_zpalph[out_base + j1] = static_cast<double>(fmaf(sh_diff_slope_f[j1], r_j1, acc_rv_1)) +
+                out_zpalph[out_base + j1] = static_cast<double>(fmaf(sh_diff_slope_f[j1], r_j1, acc_rv_1 + sh_diff_const_f[j1])) +
                                              __ldg(&sp_rv[sp_base + j1]);
                 out_rototl[out_base + j1] = static_cast<double>(acc_ro_1 * r_j1) + __ldg(&sp_ro[sp_base + j1]);
             } else {
@@ -1709,13 +1931,13 @@ __global__ void kernel_molpot_fp32(
         }
     } else {
         if (j0 >= 1 && j0 < imax) {
-            const double dz = static_cast<double>(fmaf(sh_diff_slope_f[j0], r_j0, acc_rv_0));
+            const double dz = static_cast<double>(fmaf(sh_diff_slope_f[j0], r_j0, acc_rv_0 + sh_diff_const_f[j0]));
             const double dr = static_cast<double>(acc_ro_0 * r_j0);
             if (dz != 0.0) atomicAdd(&out_zpalph[out_base + j0], dz);
             if (dr != 0.0) atomicAdd(&out_rototl[out_base + j0], dr);
         }
         if (j1 >= 1 && j1 < imax) {
-            const double dz = static_cast<double>(fmaf(sh_diff_slope_f[j1], r_j1, acc_rv_1));
+            const double dz = static_cast<double>(fmaf(sh_diff_slope_f[j1], r_j1, acc_rv_1 + sh_diff_const_f[j1]));
             const double dr = static_cast<double>(acc_ro_1 * r_j1);
             if (dz != 0.0) atomicAdd(&out_zpalph[out_base + j1], dz);
             if (dr != 0.0) atomicAdd(&out_rototl[out_base + j1], dr);
@@ -3891,6 +4113,7 @@ int phagen_gpu_molpot(
             }
         }
         m.r_z1_cut = r[std::min(439, j_last + 5)];
+        m.snlo_rv_439 = sn_rv[439];
         m.snlo_rv_440 = sn_rv[440];
         m.snlo_roq_440 = sn_roq[440];
         m.r1_f = static_cast<float>(m.r1);
@@ -4143,8 +4366,9 @@ int phagen_gpu_molpot(
         if (use_fp64) {
             const int s_tile_cap = std::min(n_species, 2);
             const int use_molpot_cheb = phagen_molpot_cheb_enabled();
+            const int use_molpot_z3 = phagen_molpot_z3_enabled();
             const size_t smem_bytes =
-                (static_cast<size_t>(s_tile_cap) * 3 * 441 + 441 + kMolpotNbrTile + 442 + 4 * kMolpotChebM) * sizeof(double) +
+                (static_cast<size_t>(s_tile_cap) * 3 * 441 + 441 + kMolpotNbrTile + 2 * 442 + 4 * kMolpotChebM) * sizeof(double) +
                 static_cast<size_t>(4 * kMolpotNbrTile + 2) * sizeof(int);
             if (smem_bytes > 48000) {
                 if (!check_cuda(cudaFuncSetAttribute(kernel_molpot_fp64, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)), "molpot_fp64 smem")) {
@@ -4152,15 +4376,16 @@ int phagen_gpu_molpot(
                 }
             }
             kernel_molpot_fp64<<<bc, block_threads, smem_bytes, stream>>>(
-                n_species, use_molpot_cheb, d_meta, d_sp_rad, d_sp_rv, d_sp_ro, d_sp_snlo_rv, d_sp_snlo_roq,
+                n_species, use_molpot_cheb, use_molpot_z3, d_meta, d_sp_rad, d_sp_rv, d_sp_ro, d_sp_snlo_rv, d_sp_snlo_roq,
                 bc, d_center_sp, d_center_imax, d_center_tail, d_center_off, d_center_z1_end,
                 d_nbr_sp, d_nbr_dist, d_nbr_mult, d_out_zpalph, d_out_rototl);
             if (!check_cuda(cudaGetLastError(), "kernel_molpot_fp64")) return -1;
         } else if (use_hybrid) {
             const int s_tile_cap = (n_species == 1) ? 1 : 2;
             const int use_molpot_cheb = phagen_molpot_cheb_enabled();
+            const int use_molpot_z3 = phagen_molpot_z3_enabled();
             const size_t smem_bytes =
-                (static_cast<size_t>(s_tile_cap) * 4 * 441 + 441 + 2 * kMolpotNbrTile + 442 + 4 * kMolpotChebM) * sizeof(double) +
+                (static_cast<size_t>(s_tile_cap) * 4 * 441 + 441 + 2 * kMolpotNbrTile + 2 * 442 + 4 * kMolpotChebM) * sizeof(double) +
                 static_cast<size_t>(s_tile_cap) * 6 * 441 * sizeof(float) +
                 static_cast<size_t>(3 * kMolpotNbrTile + 2) * sizeof(int);
             if (smem_bytes > 48000) {
@@ -4177,7 +4402,7 @@ int phagen_gpu_molpot(
                 if (!check_cuda(cudaGetLastError(), "kernel_molpot_init_out")) return -1;
             }
             kernel_molpot_hybrid<<<bc * splits, block_threads, smem_bytes, stream>>>(
-                n_species, use_molpot_cheb, d_meta, d_sp_rad, d_sp_xref, d_sp_rv_a0, d_sp_roq_a0,
+                n_species, use_molpot_cheb, use_molpot_z3, d_meta, d_sp_rad, d_sp_xref, d_sp_rv_a0, d_sp_roq_a0,
                 d_sp_rv_a1_f, d_sp_rv_a2_f, d_sp_rv_a3_f,
                 d_sp_roq_a1_f, d_sp_roq_a2_f, d_sp_roq_a3_f,
                 d_sp_rv, d_sp_ro,
@@ -4187,9 +4412,10 @@ int phagen_gpu_molpot(
         } else {
             const int s_tile_cap = (n_species == 1) ? 1 : 2;
             const int use_molpot_cheb = phagen_molpot_cheb_enabled();
+            const int use_molpot_z3 = phagen_molpot_z3_enabled();
             const size_t smem_bytes =
                 static_cast<size_t>(4 * kMolpotChebM) * sizeof(double) +
-                (static_cast<size_t>(s_tile_cap) * 10 * 441 + 441 + 2 * kMolpotNbrTile + 442) * sizeof(float) +
+                (static_cast<size_t>(s_tile_cap) * 10 * 441 + 441 + 2 * kMolpotNbrTile + 2 * 442) * sizeof(float) +
                 static_cast<size_t>(3 * kMolpotNbrTile + 2) * sizeof(int);
             if (smem_bytes > 48000) {
                 if (!check_cuda(cudaFuncSetAttribute(kernel_molpot_fp32, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)), "molpot_fp32 smem")) {
@@ -4205,7 +4431,7 @@ int phagen_gpu_molpot(
                 if (!check_cuda(cudaGetLastError(), "kernel_molpot_init_out")) return -1;
             }
             kernel_molpot_fp32<<<bc * splits, block_threads, smem_bytes, stream>>>(
-                n_species, use_molpot_cheb, d_meta, d_sp_rad_f, d_sp_xref_f,
+                n_species, use_molpot_cheb, use_molpot_z3, d_meta, d_sp_rad_f, d_sp_xref_f,
                 d_sp_rv_a0_f, d_sp_rv_a1_f, d_sp_rv_a2_f, d_sp_rv_a3_f,
                 d_sp_roq_a0_f, d_sp_roq_a1_f, d_sp_roq_a2_f, d_sp_roq_a3_f,
                 d_sp_rv, d_sp_ro,
