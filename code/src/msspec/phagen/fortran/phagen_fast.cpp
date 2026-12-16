@@ -1911,6 +1911,61 @@ extern "C" int phagen_vxc_cheb_should_use(int local_n_envs) {
     return (local_n_envs >= 16) ? 1 : 0;
 }
 
+extern "C" int phagen_molpot_cheb_enabled(void) {
+    return env_is_false("MSSPEC_PHAGEN_MOLPOT_CHEB") ? 0 : 1;
+}
+
+constexpr int MOLPOT_CHEB_M = 12;
+constexpr double MOLPOT_CHEB_TAU_CERT = 2.0e-5;
+
+inline double clenshaw12_d(double t, const double *c) {
+    const double two_t = 2.0 * t;
+    double b1 = 0.0, b2 = 0.0;
+    for (int k = MOLPOT_CHEB_M - 1; k >= 1; --k) {
+        double b0 = c[k] + two_t * b1 - b2;
+        b2 = b1;
+        b1 = b0;
+    }
+    return c[0] + t * b1 - b2;
+}
+
+inline float clenshaw12_f(float t, const float *c) {
+    const float two_t = 2.0f * t;
+    float b1 = 0.0f, b2 = 0.0f;
+    for (int k = MOLPOT_CHEB_M - 1; k >= 1; --k) {
+        float b0 = c[k] + two_t * b1 - b2;
+        b2 = b1;
+        b1 = b0;
+    }
+    return c[0] + t * b1 - b2;
+}
+
+struct MolpotChebTables {
+    std::array<double, MOLPOT_CHEB_M> rhat{};
+    std::array<double, MOLPOT_CHEB_M * MOLPOT_CHEB_M> cmat{};
+    std::array<float, MOLPOT_CHEB_M> rhat_f{};
+    std::array<float, MOLPOT_CHEB_M * MOLPOT_CHEB_M> cmat_f{};
+
+    MolpotChebTables() {
+        const double inv_m = 1.0 / static_cast<double>(MOLPOT_CHEB_M);
+        for (int m = 0; m < MOLPOT_CHEB_M; ++m) {
+            const double theta = (static_cast<double>(m) + 0.5) * PI * inv_m;
+            rhat[m] = std::sqrt(0.5 * (std::cos(theta) + 1.0));
+            rhat_f[m] = static_cast<float>(rhat[m]);
+            for (int k = 0; k < MOLPOT_CHEB_M; ++k) {
+                const double scale = (k == 0) ? inv_m : (2.0 * inv_m);
+                cmat[k * MOLPOT_CHEB_M + m] = scale * std::cos(static_cast<double>(k) * theta);
+                cmat_f[k * MOLPOT_CHEB_M + m] = static_cast<float>(cmat[k * MOLPOT_CHEB_M + m]);
+            }
+        }
+    }
+};
+
+inline const MolpotChebTables &get_molpot_cheb_tables() {
+    static const MolpotChebTables tbl;
+    return tbl;
+}
+
 extern "C" void phagen_build_hl_cheb_table(
     double rs_min,
     double rs_max,
@@ -3897,6 +3952,8 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
     std::vector<double> beta_env(static_cast<size_t>(n_envs) * 441, 0.0);
     std::vector<double> gamma_env(static_cast<size_t>(n_envs) * 441, 0.0);
 
+    const bool use_molpot_cheb_global = phagen_molpot_cheb_enabled() != 0;
+
     auto eval_molpot_env_cpu = [&](int e) {
         const SpeciesData &spa = species[env_sp[e]];
         const int imax = env_imax[e];
@@ -3905,6 +3962,108 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
         const int off = env_nbr_off[e];
         const int z1e = env_z1_end[e];
         const int end = env_nbr_off[e + 1];
+        const bool cheb_active = use_molpot_cheb_global && (imax >= 64);
+        const double r_max_a = (imax > 0) ? spa.rad[imax - 1] : 0.0;
+        static thread_local std::vector<int> far_ks;
+        far_ks.clear();
+
+        auto eval_z1_direct_f32 = [&](int k, float *azp, float *art, double *dslope) {
+            const SpeciesData &spb = species[nbr_sp[k]];
+            const double d = nbr_dist[k];
+            const float df = static_cast<float>(d);
+            const float pref_f = static_cast<float>(static_cast<double>(nbr_mult[k]) / (2.0 * d));
+            const float *brad_f = spb.rad_f.data();
+
+            int j_start = 1;
+            if (d > spb.r_z1_cut && d + spa.rad[imax - 1] <= spb.rad[439]) {
+                double r_tail = d - spb.r_z1_cut;
+                j_start = static_cast<int>(
+                    std::upper_bound(spa.rad.begin() + 1, spa.rad.begin() + imax, r_tail) - spa.rad.begin());
+                if (j_start > 1 && spb.c_rv != 0.0) {
+                    double s = spb.c_rv * static_cast<double>(nbr_mult[k]) / d;
+                    dslope[1] += s;
+                    dslope[j_start] -= s;
+                }
+            }
+            if (j_start >= imax) return;
+
+            int j = j_start;
+            float x_init_p = df + spa.rad_f[j];
+            float x_init_m = std::abs(df - spa.rad_f[j]);
+            int idx_p = (x_init_p >= brad_f[1] && x_init_p < brad_f[439]) ? minterp_find_idx_f32(x_init_p, brad_f) : 1;
+            int idx_m = (x_init_m >= brad_f[1] && x_init_m < brad_f[439]) ? minterp_find_idx_f32(x_init_m, brad_f) : 1;
+#if defined(__AVX2__) && defined(__FMA__)
+            const __m256 vdf = _mm256_set1_ps(df);
+            const __m256 vpref = _mm256_set1_ps(pref_f);
+            const __m256 vabs_f = _mm256_set1_ps(-0.0f);
+            for (; j + 8 <= imax; j += 8) {
+                __m256 vrj = _mm256_loadu_ps(spa.rad_f.data() + j);
+                float xp0 = df + spa.rad_f[j], xp7 = df + spa.rad_f[j + 7];
+                float xm0 = std::abs(df - spa.rad_f[j]), xm7 = std::abs(df - spa.rad_f[j + 7]);
+                float xm_lo = std::min(xm0, xm7), xm_hi = std::max(xm0, xm7);
+                if (xp0 > brad_f[idx_p] && xp7 < brad_f[idx_p + 1] &&
+                    xm_lo > brad_f[idx_m] && xm_hi < brad_f[idx_m + 1] &&
+                    ((df >= spa.rad_f[j + 7]) || (df <= spa.rad_f[j]))) {
+                    if (idx_p == idx_m) {
+                        __m256 vdx = _mm256_mul_ps(_mm256_set1_ps(2.0f), _mm256_min_ps(vdf, vrj));
+                        __m256 vxr = _mm256_set1_ps(spb.cubic_xref_f[idx_m]);
+                        __m256 vtm = (df >= spa.rad_f[j + 7])
+                            ? _mm256_sub_ps(_mm256_sub_ps(vdf, vxr), vrj)
+                            : _mm256_sub_ps(_mm256_sub_ps(vrj, vxr), vdf);
+                        __m256 vtp = _mm256_add_ps(vtm, vdx);
+                        __m256 vs = _mm256_add_ps(vtp, vtm);
+                        __m256 vq = _mm256_fmadd_ps(vtp, vtp, _mm256_fmadd_ps(vtp, vtm, _mm256_mul_ps(vtm, vtm)));
+                        __m256 drv = _mm256_fmadd_ps(
+                            vdx,
+                            _mm256_fmadd_ps(vq, _mm256_set1_ps(spb.rv_a3_f[idx_m]),
+                                _mm256_fmadd_ps(vs, _mm256_set1_ps(spb.rv_a2_f[idx_m]), _mm256_set1_ps(spb.rv_a1_f[idx_m]))),
+                            _mm256_mul_ps(_mm256_set1_ps(spb.c_rv_f), vdx));
+                        __m256 dro = _mm256_mul_ps(
+                            vdx,
+                            _mm256_fmadd_ps(vq, _mm256_set1_ps(spb.roq_a3_f[idx_m]),
+                                _mm256_fmadd_ps(vs, _mm256_set1_ps(spb.roq_a2_f[idx_m]), _mm256_set1_ps(spb.roq_a1_f[idx_m]))));
+                        _mm256_storeu_ps(azp + j, _mm256_fmadd_ps(vpref, drv, _mm256_loadu_ps(azp + j)));
+                        _mm256_storeu_ps(art + j, _mm256_fmadd_ps(vpref, dro, _mm256_loadu_ps(art + j)));
+                    } else {
+                        __m256 vxp = _mm256_add_ps(vdf, vrj);
+                        __m256 vxm = _mm256_andnot_ps(vabs_f, _mm256_sub_ps(vdf, vrj));
+                        __m256 vtp = _mm256_sub_ps(vxp, _mm256_set1_ps(spb.cubic_xref_f[idx_p]));
+                        __m256 vtm = _mm256_sub_ps(vxm, _mm256_set1_ps(spb.cubic_xref_f[idx_m]));
+                        __m256 vcrv = _mm256_set1_ps(spb.c_rv_f);
+                        __m256 rvp = _mm256_fmadd_ps(vcrv, vxp,
+                            _mm256_fmadd_ps(vtp, _mm256_fmadd_ps(vtp, _mm256_fmadd_ps(vtp,
+                                _mm256_set1_ps(spb.rv_a3_f[idx_p]), _mm256_set1_ps(spb.rv_a2_f[idx_p])),
+                                _mm256_set1_ps(spb.rv_a1_f[idx_p])), _mm256_set1_ps(spb.rv_a0_f[idx_p])));
+                        __m256 rvm = _mm256_fmadd_ps(vcrv, vxm,
+                            _mm256_fmadd_ps(vtm, _mm256_fmadd_ps(vtm, _mm256_fmadd_ps(vtm,
+                                _mm256_set1_ps(spb.rv_a3_f[idx_m]), _mm256_set1_ps(spb.rv_a2_f[idx_m])),
+                                _mm256_set1_ps(spb.rv_a1_f[idx_m])), _mm256_set1_ps(spb.rv_a0_f[idx_m])));
+                        __m256 rop = _mm256_fmadd_ps(vtp, _mm256_fmadd_ps(vtp, _mm256_fmadd_ps(vtp,
+                            _mm256_set1_ps(spb.roq_a3_f[idx_p]), _mm256_set1_ps(spb.roq_a2_f[idx_p])),
+                            _mm256_set1_ps(spb.roq_a1_f[idx_p])), _mm256_set1_ps(spb.roq_a0_f[idx_p]));
+                        __m256 rom = _mm256_fmadd_ps(vtm, _mm256_fmadd_ps(vtm, _mm256_fmadd_ps(vtm,
+                            _mm256_set1_ps(spb.roq_a3_f[idx_m]), _mm256_set1_ps(spb.roq_a2_f[idx_m])),
+                            _mm256_set1_ps(spb.roq_a1_f[idx_m])), _mm256_set1_ps(spb.roq_a0_f[idx_m]));
+                        _mm256_storeu_ps(azp + j, _mm256_fmadd_ps(vpref, _mm256_sub_ps(rvp, rvm), _mm256_loadu_ps(azp + j)));
+                        _mm256_storeu_ps(art + j, _mm256_fmadd_ps(vpref, _mm256_sub_ps(rop, rom), _mm256_loadu_ps(art + j)));
+                    }
+                    continue;
+                }
+                for (int jj = j; jj < j + 8; ++jj) {
+                    float drv = 0.0f, dro = 0.0f;
+                    minterp_diff_scalar_f32(df, spa.rad_f[jj], spb, true, idx_p, idx_m, drv, dro);
+                    azp[jj] += pref_f * drv;
+                    art[jj] += pref_f * dro;
+                }
+            }
+#endif
+            for (; j < imax; ++j) {
+                float drv = 0.0f, dro = 0.0f;
+                minterp_diff_scalar_f32(df, spa.rad_f[j], spb, true, idx_p, idx_m, drv, dro);
+                azp[j] += pref_f * drv;
+                art[j] += pref_f * dro;
+            }
+        };
 
         if (precision_mode == PHAGEN_PRECISION_SINGLE) {
             float acc_zp_f[448]{};
@@ -3913,99 +4072,62 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
             for (int k = off; k < z1e; ++k) {
                 const SpeciesData &spb = species[nbr_sp[k]];
                 const double d = nbr_dist[k];
-                const float df = static_cast<float>(d);
-                const float pref_f = static_cast<float>(static_cast<double>(nbr_mult[k]) / (2.0 * d));
-                const float *brad_f = spb.rad_f.data();
-
-                int j_start = 1;
-                if (d > spb.r_z1_cut && d + spa.rad[imax - 1] <= spb.rad[439]) {
-                    double r_tail = d - spb.r_z1_cut;
-                    j_start = static_cast<int>(
-                        std::upper_bound(spa.rad.begin() + 1, spa.rad.begin() + imax, r_tail) - spa.rad.begin());
-                    if (j_start > 1 && spb.c_rv != 0.0) {
-                        double s = spb.c_rv * static_cast<double>(nbr_mult[k]) / d;
-                        diff_slope[1] += s;
-                        diff_slope[j_start] -= s;
-                    }
+                if (cheb_active && d >= 1.4 * r_max_a && d <= spb.r_z1_cut && d + r_max_a <= spb.rad[439]) {
+                    far_ks.push_back(k);
+                    continue;
                 }
-                if (j_start >= imax) continue;
-
-                int j = j_start;
-                float x_init_p = df + spa.rad_f[j];
-                float x_init_m = std::abs(df - spa.rad_f[j]);
-                int idx_p = (x_init_p >= brad_f[1] && x_init_p < brad_f[439]) ? minterp_find_idx_f32(x_init_p, brad_f) : 1;
-                int idx_m = (x_init_m >= brad_f[1] && x_init_m < brad_f[439]) ? minterp_find_idx_f32(x_init_m, brad_f) : 1;
-#if defined(__AVX2__) && defined(__FMA__)
-                const __m256 vdf = _mm256_set1_ps(df);
-                const __m256 vpref = _mm256_set1_ps(pref_f);
-                const __m256 vabs_f = _mm256_set1_ps(-0.0f);
-                for (; j + 8 <= imax; j += 8) {
-                    __m256 vrj = _mm256_loadu_ps(spa.rad_f.data() + j);
-                    float xp0 = df + spa.rad_f[j], xp7 = df + spa.rad_f[j + 7];
-                    float xm0 = std::abs(df - spa.rad_f[j]), xm7 = std::abs(df - spa.rad_f[j + 7]);
-                    float xm_lo = std::min(xm0, xm7), xm_hi = std::max(xm0, xm7);
-                    if (xp0 > brad_f[idx_p] && xp7 < brad_f[idx_p + 1] &&
-                        xm_lo > brad_f[idx_m] && xm_hi < brad_f[idx_m + 1] &&
-                        ((df >= spa.rad_f[j + 7]) || (df <= spa.rad_f[j]))) {
-                        if (idx_p == idx_m) {
-                            __m256 vdx = _mm256_mul_ps(_mm256_set1_ps(2.0f), _mm256_min_ps(vdf, vrj));
-                            __m256 vxr = _mm256_set1_ps(spb.cubic_xref_f[idx_m]);
-                            __m256 vtm = (df >= spa.rad_f[j + 7])
-                                ? _mm256_sub_ps(_mm256_sub_ps(vdf, vxr), vrj)
-                                : _mm256_sub_ps(_mm256_sub_ps(vrj, vxr), vdf);
-                            __m256 vtp = _mm256_add_ps(vtm, vdx);
-                            __m256 vs = _mm256_add_ps(vtp, vtm);
-                            __m256 vq = _mm256_fmadd_ps(vtp, vtp, _mm256_fmadd_ps(vtp, vtm, _mm256_mul_ps(vtm, vtm)));
-                            __m256 drv = _mm256_fmadd_ps(
-                                vdx,
-                                _mm256_fmadd_ps(vq, _mm256_set1_ps(spb.rv_a3_f[idx_m]),
-                                    _mm256_fmadd_ps(vs, _mm256_set1_ps(spb.rv_a2_f[idx_m]), _mm256_set1_ps(spb.rv_a1_f[idx_m]))),
-                                _mm256_mul_ps(_mm256_set1_ps(spb.c_rv_f), vdx));
-                            __m256 dro = _mm256_mul_ps(
-                                vdx,
-                                _mm256_fmadd_ps(vq, _mm256_set1_ps(spb.roq_a3_f[idx_m]),
-                                    _mm256_fmadd_ps(vs, _mm256_set1_ps(spb.roq_a2_f[idx_m]), _mm256_set1_ps(spb.roq_a1_f[idx_m]))));
-                            _mm256_storeu_ps(acc_zp_f + j, _mm256_fmadd_ps(vpref, drv, _mm256_loadu_ps(acc_zp_f + j)));
-                            _mm256_storeu_ps(acc_rt_f + j, _mm256_fmadd_ps(vpref, dro, _mm256_loadu_ps(acc_rt_f + j)));
-                        } else {
-                            __m256 vxp = _mm256_add_ps(vdf, vrj);
-                            __m256 vxm = _mm256_andnot_ps(vabs_f, _mm256_sub_ps(vdf, vrj));
-                            __m256 vtp = _mm256_sub_ps(vxp, _mm256_set1_ps(spb.cubic_xref_f[idx_p]));
-                            __m256 vtm = _mm256_sub_ps(vxm, _mm256_set1_ps(spb.cubic_xref_f[idx_m]));
-                            __m256 vcrv = _mm256_set1_ps(spb.c_rv_f);
-                            __m256 rvp = _mm256_fmadd_ps(vcrv, vxp,
-                                _mm256_fmadd_ps(vtp, _mm256_fmadd_ps(vtp, _mm256_fmadd_ps(vtp,
-                                    _mm256_set1_ps(spb.rv_a3_f[idx_p]), _mm256_set1_ps(spb.rv_a2_f[idx_p])),
-                                    _mm256_set1_ps(spb.rv_a1_f[idx_p])), _mm256_set1_ps(spb.rv_a0_f[idx_p])));
-                            __m256 rvm = _mm256_fmadd_ps(vcrv, vxm,
-                                _mm256_fmadd_ps(vtm, _mm256_fmadd_ps(vtm, _mm256_fmadd_ps(vtm,
-                                    _mm256_set1_ps(spb.rv_a3_f[idx_m]), _mm256_set1_ps(spb.rv_a2_f[idx_m])),
-                                    _mm256_set1_ps(spb.rv_a1_f[idx_m])), _mm256_set1_ps(spb.rv_a0_f[idx_m])));
-                            __m256 rop = _mm256_fmadd_ps(vtp, _mm256_fmadd_ps(vtp, _mm256_fmadd_ps(vtp,
-                                _mm256_set1_ps(spb.roq_a3_f[idx_p]), _mm256_set1_ps(spb.roq_a2_f[idx_p])),
-                                _mm256_set1_ps(spb.roq_a1_f[idx_p])), _mm256_set1_ps(spb.roq_a0_f[idx_p]));
-                            __m256 rom = _mm256_fmadd_ps(vtm, _mm256_fmadd_ps(vtm, _mm256_fmadd_ps(vtm,
-                                _mm256_set1_ps(spb.roq_a3_f[idx_m]), _mm256_set1_ps(spb.roq_a2_f[idx_m])),
-                                _mm256_set1_ps(spb.roq_a1_f[idx_m])), _mm256_set1_ps(spb.roq_a0_f[idx_m]));
-                            _mm256_storeu_ps(acc_zp_f + j, _mm256_fmadd_ps(vpref, _mm256_sub_ps(rvp, rvm), _mm256_loadu_ps(acc_zp_f + j)));
-                            _mm256_storeu_ps(acc_rt_f + j, _mm256_fmadd_ps(vpref, _mm256_sub_ps(rop, rom), _mm256_loadu_ps(acc_rt_f + j)));
-                        }
-                        continue;
-                    }
-                    for (int jj = j; jj < j + 8; ++jj) {
+                eval_z1_direct_f32(k, acc_zp_f, acc_rt_f, diff_slope);
+            }
+            if (far_ks.size() >= 4) {
+                const auto &tbl = get_molpot_cheb_tables();
+                const float rmax_f = static_cast<float>(r_max_a);
+                float r_nodes[MOLPOT_CHEB_M];
+                for (int m = 0; m < MOLPOT_CHEB_M; ++m) r_nodes[m] = rmax_f * tbl.rhat_f[m];
+                float S_rv[MOLPOT_CHEB_M]{}, S_ro[MOLPOT_CHEB_M]{};
+                for (int k : far_ks) {
+                    const SpeciesData &spb = species[nbr_sp[k]];
+                    const double d = nbr_dist[k];
+                    const float df = static_cast<float>(d);
+                    const float pref_f = static_cast<float>(static_cast<double>(nbr_mult[k]) / (2.0 * d));
+                    const float *brad_f = spb.rad_f.data();
+                    int idx_p = minterp_find_idx_f32(df + r_nodes[0], brad_f);
+                    int idx_m = minterp_find_idx_f32(std::abs(df - r_nodes[0]), brad_f);
+                    for (int m = 0; m < MOLPOT_CHEB_M; ++m) {
+                        const float rm = r_nodes[m];
                         float drv = 0.0f, dro = 0.0f;
-                        minterp_diff_scalar_f32(df, spa.rad_f[jj], spb, true, idx_p, idx_m, drv, dro);
-                        acc_zp_f[jj] += pref_f * drv;
-                        acc_rt_f[jj] += pref_f * dro;
+                        minterp_diff_scalar_f32(df, rm, spb, true, idx_p, idx_m, drv, dro);
+                        const float w = pref_f / rm;
+                        S_rv[m] += w * drv;
+                        S_ro[m] += w * dro;
                     }
                 }
-#endif
-                for (; j < imax; ++j) {
-                    float drv = 0.0f, dro = 0.0f;
-                    minterp_diff_scalar_f32(df, spa.rad_f[j], spb, true, idx_p, idx_m, drv, dro);
-                    acc_zp_f[j] += pref_f * drv;
-                    acc_rt_f[j] += pref_f * dro;
+                float c_rv[MOLPOT_CHEB_M]{}, c_ro[MOLPOT_CHEB_M]{};
+                for (int kc = 0; kc < MOLPOT_CHEB_M; ++kc) {
+                    float arv = 0.0f, aro = 0.0f;
+                    for (int m = 0; m < MOLPOT_CHEB_M; ++m) {
+                        const float cm = tbl.cmat_f[kc * MOLPOT_CHEB_M + m];
+                        arv += cm * S_rv[m];
+                        aro += cm * S_ro[m];
+                    }
+                    c_rv[kc] = arv;
+                    c_ro[kc] = aro;
                 }
+                const float tail_rv = (std::abs(c_rv[10]) + std::abs(c_rv[11])) / std::max(std::abs(c_rv[0]), 1.0e-12f);
+                const float tail_ro = (std::abs(c_ro[10]) + std::abs(c_ro[11])) / std::max(std::abs(c_ro[0]), 1.0e-12f);
+                if (tail_rv <= static_cast<float>(MOLPOT_CHEB_TAU_CERT) &&
+                    tail_ro <= static_cast<float>(MOLPOT_CHEB_TAU_CERT)) {
+                    const float inv_rmax2 = 1.0f / (rmax_f * rmax_f);
+                    for (int j = 1; j < imax; ++j) {
+                        const float rj = spa.rad_f[j];
+                        const float tj = 2.0f * (rj * rj) * inv_rmax2 - 1.0f;
+                        acc_zp_f[j] += rj * clenshaw12_f(tj, c_rv);
+                        acc_rt_f[j] += rj * clenshaw12_f(tj, c_ro);
+                    }
+                } else {
+                    for (int k : far_ks) eval_z1_direct_f32(k, acc_zp_f, acc_rt_f, diff_slope);
+                }
+            } else {
+                for (int k : far_ks) eval_z1_direct_f32(k, acc_zp_f, acc_rt_f, diff_slope);
             }
             for (int k = z1e; k < end; ++k) {
                 const SpeciesData &spb = species[nbr_sp[k]];
@@ -4084,7 +4206,7 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
         double acc_rt[441]{};
         double diff_slope[442]{};
 
-        for (int k = off; k < z1e; ++k) {
+        auto eval_z1_direct_f64 = [&](int k) {
             const SpeciesData &spb = species[nbr_sp[k]];
             const double d = nbr_dist[k];
             const double pref = static_cast<double>(nbr_mult[k]) / (2.0 * d);
@@ -4103,7 +4225,7 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
                     diff_slope[j_start] -= s;
                 }
             }
-            if (j_start >= imax) continue;
+            if (j_start >= imax) return;
 
             int j = j_start;
             double x_init_p = d + spa.rad[j];
@@ -4177,6 +4299,73 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
                 acc_zp[j] += pref * (rv_p - rv_m);
                 acc_rt[j] += pref * (ro_p - ro_m);
             }
+        };
+
+        for (int k = off; k < z1e; ++k) {
+            const SpeciesData &spb = species[nbr_sp[k]];
+            const double d = nbr_dist[k];
+            if (cheb_active && d >= 1.4 * r_max_a && d <= spb.r_z1_cut && d + r_max_a <= spb.rad[439]) {
+                far_ks.push_back(k);
+                continue;
+            }
+            eval_z1_direct_f64(k);
+        }
+        if (far_ks.size() >= 4) {
+            const auto &tbl = get_molpot_cheb_tables();
+            double r_nodes[MOLPOT_CHEB_M];
+            for (int m = 0; m < MOLPOT_CHEB_M; ++m) r_nodes[m] = r_max_a * tbl.rhat[m];
+            double S_rv[MOLPOT_CHEB_M]{}, S_ro[MOLPOT_CHEB_M]{};
+            for (int k : far_ks) {
+                const SpeciesData &spb = species[nbr_sp[k]];
+                const double d = nbr_dist[k];
+                const double pref = static_cast<double>(nbr_mult[k]) / (2.0 * d);
+                const double *brad = spb.rad.data();
+                const double *brv = spb.snlo_rv.data();
+                const double *bro = spb.snlo_roq.data();
+                int idx_p = minterp_find_idx(d + r_nodes[0], brad);
+                int idx_m = minterp_find_idx(std::abs(d - r_nodes[0]), brad);
+                for (int m = 0; m < MOLPOT_CHEB_M; ++m) {
+                    const double rm = r_nodes[m];
+                    double rv_p = 0.0, ro_p = 0.0, rv_m = 0.0, ro_m = 0.0;
+                    minterp_cubic_pair(d + rm, idx_p, brad, brv, bro, spb.cubic_xref.data(),
+                                       spb.rv_a0.data(), spb.rv_a1.data(), spb.rv_a2.data(), spb.rv_a3.data(),
+                                       spb.roq_a0.data(), spb.roq_a1.data(), spb.roq_a2.data(), spb.roq_a3.data(),
+                                       rv_p, ro_p);
+                    minterp_cubic_pair(std::abs(d - rm), idx_m, brad, brv, bro, spb.cubic_xref.data(),
+                                       spb.rv_a0.data(), spb.rv_a1.data(), spb.rv_a2.data(), spb.rv_a3.data(),
+                                       spb.roq_a0.data(), spb.roq_a1.data(), spb.roq_a2.data(), spb.roq_a3.data(),
+                                       rv_m, ro_m);
+                    const double w = pref / rm;
+                    S_rv[m] += w * (rv_p - rv_m);
+                    S_ro[m] += w * (ro_p - ro_m);
+                }
+            }
+            double c_rv[MOLPOT_CHEB_M]{}, c_ro[MOLPOT_CHEB_M]{};
+            for (int kc = 0; kc < MOLPOT_CHEB_M; ++kc) {
+                double arv = 0.0, aro = 0.0;
+                for (int m = 0; m < MOLPOT_CHEB_M; ++m) {
+                    const double cm = tbl.cmat[kc * MOLPOT_CHEB_M + m];
+                    arv += cm * S_rv[m];
+                    aro += cm * S_ro[m];
+                }
+                c_rv[kc] = arv;
+                c_ro[kc] = aro;
+            }
+            const double tail_rv = (std::abs(c_rv[10]) + std::abs(c_rv[11])) / std::max(std::abs(c_rv[0]), 1.0e-12);
+            const double tail_ro = (std::abs(c_ro[10]) + std::abs(c_ro[11])) / std::max(std::abs(c_ro[0]), 1.0e-12);
+            if (tail_rv <= MOLPOT_CHEB_TAU_CERT && tail_ro <= MOLPOT_CHEB_TAU_CERT) {
+                const double inv_rmax2 = 1.0 / (r_max_a * r_max_a);
+                for (int j = 1; j < imax; ++j) {
+                    const double rj = spa.rad[j];
+                    const double tj = 2.0 * (rj * rj) * inv_rmax2 - 1.0;
+                    acc_zp[j] += rj * clenshaw12_d(tj, c_rv);
+                    acc_rt[j] += rj * clenshaw12_d(tj, c_ro);
+                }
+            } else {
+                for (int k : far_ks) eval_z1_direct_f64(k);
+            }
+        } else {
+            for (int k : far_ks) eval_z1_direct_f64(k);
         }
         for (int k = z1e; k < end; ++k) {
             const SpeciesData &spb = species[nbr_sp[k]];
@@ -5373,7 +5562,8 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
                                  static_cast<size_t>(kxe) * n_envs > 16);
         const bool h_guard_vxc = (precision_mode != PHAGEN_PRECISION_SINGLE);
         const bool h_pipe_fp32 = (precision_mode == PHAGEN_PRECISION_SINGLE);
-        const bool h_use_cheb = (irho != 0) && (nedhlp == 0) && (phagen_vxc_cheb_should_use(n_envs) != 0);
+        const bool h_use_cheb = (precision_mode != PHAGEN_PRECISION_SINGLE) && (irho != 0) &&
+                                (nedhlp == 0) && (phagen_vxc_cheb_should_use(n_envs) != 0);
 
         std::vector<HlChebTable> cheb_all(h_use_cheb ? kxe : 0);
         if (h_use_cheb) {
