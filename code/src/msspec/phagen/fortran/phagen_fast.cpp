@@ -1158,7 +1158,27 @@ struct SpatialGrid {
             double qy = (cy0 < c.miny) ? c.miny - cy0 : (cy0 > c.maxy ? cy0 - c.maxy : 0.0);
             double qz = (cz0 < c.minz) ? c.minz - cz0 : (cz0 > c.maxz ? cz0 - c.maxz : 0.0);
             if (qx * qx + qy * qy + qz * qz > r2) return;
-            for (int idx = c.start; idx < c.end; ++idx) {
+            int idx = c.start;
+#if defined(__AVX2__) && defined(__FMA__)
+            const __m256d vcx = _mm256_set1_pd(cx0), vcy = _mm256_set1_pd(cy0), vcz = _mm256_set1_pd(cz0);
+            const __m256d vr2 = _mm256_set1_pd(r2);
+            for (; idx + 4 <= c.end; idx += 4) {
+                __m256d rx = _mm256_sub_pd(_mm256_loadu_pd(gx.data() + idx), vcx);
+                __m256d ry = _mm256_sub_pd(_mm256_loadu_pd(gy.data() + idx), vcy);
+                __m256d rz = _mm256_sub_pd(_mm256_loadu_pd(gz.data() + idx), vcz);
+                __m256d vd2 = _mm256_fmadd_pd(rz, rz, _mm256_fmadd_pd(ry, ry, _mm256_mul_pd(rx, rx)));
+                int mask = _mm256_movemask_pd(_mm256_cmp_pd(vd2, vr2, _CMP_LE_OQ));
+                if (mask == 0) continue;
+                alignas(32) double d2v[4];
+                _mm256_store_pd(d2v, vd2);
+                while (mask) {
+                    int b = __builtin_ctz(mask);
+                    mask &= (mask - 1);
+                    cb(gorig[idx + b], gsp[idx + b], d2v[b]);
+                }
+            }
+#endif
+            for (; idx < c.end; ++idx) {
                 double rx = gx[idx] - cx0;
                 double ry = gy[idx] - cy0;
                 double rz = gz[idx] - cz0;
@@ -1465,7 +1485,27 @@ struct SpatialGrid {
                     return;
                 }
             }
-            for (int idx = c.start; idx < c.end; ++idx) {
+            int idx = c.start;
+#if defined(__AVX2__) && defined(__FMA__)
+            const __m256d vcx = _mm256_set1_pd(cx0), vcy = _mm256_set1_pd(cy0), vcz = _mm256_set1_pd(cz0);
+            const __m256d vr2 = _mm256_set1_pd(r2);
+            for (; idx + 4 <= c.end; idx += 4) {
+                __m256d rx = _mm256_sub_pd(_mm256_loadu_pd(gx.data() + idx), vcx);
+                __m256d ry = _mm256_sub_pd(_mm256_loadu_pd(gy.data() + idx), vcy);
+                __m256d rz = _mm256_sub_pd(_mm256_loadu_pd(gz.data() + idx), vcz);
+                __m256d vd2 = _mm256_fmadd_pd(rz, rz, _mm256_fmadd_pd(ry, ry, _mm256_mul_pd(rx, rx)));
+                int mask = _mm256_movemask_pd(_mm256_cmp_pd(vd2, vr2, _CMP_LE_OQ));
+                if (mask == 0) continue;
+                alignas(32) double d2v[4];
+                _mm256_store_pd(d2v, vd2);
+                while (mask) {
+                    int b = __builtin_ctz(mask);
+                    mask &= (mask - 1);
+                    cb(gorig[idx + b], gsp[idx + b], d2v[b]);
+                }
+            }
+#endif
+            for (; idx < c.end; ++idx) {
                 const double rx = gx[idx] - cx0;
                 const double ry = gy[idx] - cy0;
                 const double rz = gz[idx] - cz0;
@@ -2232,6 +2272,13 @@ extern "C" int phagen_plot_cache_enabled(void) {
 
 extern "C" int phagen_vxc_compact_enabled(void) {
     return env_is_false("MSSPEC_PHAGEN_VXC_COMPACT") ? 0 : 1;
+}
+
+extern "C" int phagen_gpu_csr_enabled(void) {
+    if (env_is_false("MSSPEC_PHAGEN_GPU_CSR")) return 0;
+    if (env_is_true("MSSPEC_PHAGEN_GPU_CSR")) return 1;
+    // GPU 2-pass CSR evaluates FP64 pair sqrts; faster than CPU AVX2 only on fast-FP64 GPUs.
+    return (phagen_gpu_is_built() == 1 && phagen_gpu_has_fast_fp64() == 1) ? 1 : 0;
 }
 
 constexpr int MOLPOT_CHEB_M = 12;
@@ -4160,33 +4207,167 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
     // Step 5: Stage A — 3-Zone CSR & MOLPOT over n_envs unique potential environments
     const auto t_csr0 = prof_now();
     const int n_species = static_cast<int>(species.size());
-    std::vector<double> env_tail_slope(n_envs, 0.0);
-    std::vector<int> env_nbr_off(n_envs + 1, 0);
-    std::vector<int> env_z1_end(n_envs, 0);
-
-    struct PerEnvCSR {
-        double tail_slope = 0.0;
-        std::vector<int> z1_sp, z1_mult;
-        std::vector<double> z1_dist;
-        std::vector<int> z3_sp, z3_mult;
-        std::vector<double> z3_dist;
-    };
-    std::vector<PerEnvCSR> tmp_csr(n_envs);
+    const size_t gpu_vram_limit_bytes = parse_gpu_vram_limit_bytes();
+    const bool gpu_avail = (phagen_gpu_is_built() == 1) &&
+                           (phagen_gpu_device_available(nullptr, nullptr) == 1);
+    int backend_req_mode = raw_backend_req;
+    if (backend_req_mode == 0) {
+        if (!gpu_avail) {
+            backend_req_mode = 1;
+        } else if (precision_mode == PHAGEN_PRECISION_SINGLE) {
+            backend_req_mode = 2;
+        } else if (phagen_gpu_has_fast_fp64() == 1) {
+            backend_req_mode = (n_envs < 32 && static_cast<size_t>(kxe) * n_envs < 64) ? 1 : 2;
+        } else {
+            const size_t est_tasks = static_cast<size_t>(kxe) * static_cast<size_t>(n_envs);
+            const int omp_thr = omp_get_max_threads();
+            if (n_envs < 128 && est_tasks < 512) {
+                backend_req_mode = (omp_thr >= 2)
+                    ? 1
+                    : ((precision_mode == PHAGEN_PRECISION_MIXED && (n_envs >= 24 || est_tasks >= 64))
+                        ? 2
+                        : ((n_envs >= 64 || est_tasks >= 128) ? 3 : 1));
+            } else {
+                backend_req_mode = (omp_thr >= 2)
+                    ? 3
+                    : ((precision_mode == PHAGEN_PRECISION_MIXED) ? 2 : 3);
+            }
+        }
+    }
+    const bool allow_gpu = (backend_req_mode != 1) && gpu_avail;
 
     const int nat_tot = static_cast<int>(pos_mol.size());
     const bool csr_prune = phagen_csr_prune_enabled() != 0;
     const bool skip_sort = csr_prune && (n_envs >= 256) && (n_envs * 2 >= nat_tot);
+    const bool try_gpu_csr = allow_gpu && (backend_req_mode == 2) && csr_prune && skip_sort &&
+                             (phagen_gpu_csr_enabled() != 0) && (n_envs > 0) && (nat_tot > 0);
+
     double max_z1_cut = 0.0;
     double min_rad437 = (n_species > 0) ? species[0].rad[437] : 0.0;
     std::vector<double> sp_crv(n_species, 0.0);
+    std::vector<double> sp_r_z1_cut(n_species, 0.0), sp_rad437(n_species, 0.0), sp_rad439(n_species, 0.0);
     for (int s = 0; s < n_species; ++s) {
         sp_crv[s] = species[s].c_rv;
+        sp_r_z1_cut[s] = species[s].r_z1_cut;
+        sp_rad437[s] = species[s].rad[437];
+        sp_rad439[s] = species[s].rad[439];
         if (species[s].r_z1_cut > max_z1_cut) max_z1_cut = species[s].r_z1_cut;
         if (species[s].rad[437] < min_rad437) min_rad437 = species[s].rad[437];
     }
     if (csr_prune) {
         grid.tag_cell_crv(sp_crv);
     }
+
+    std::vector<double> zpalph_env(static_cast<size_t>(n_envs) * 441, 0.0);
+    std::vector<double> rototl_env(static_cast<size_t>(n_envs) * 441, 0.0);
+    std::vector<double> rsc_env(n_envs, 0.0);
+    std::vector<double> vcoul_env(static_cast<size_t>(n_envs) * 441, 0.0);
+    std::vector<double> beta_env(static_cast<size_t>(n_envs) * 441, 0.0);
+    std::vector<double> gamma_env(static_cast<size_t>(n_envs) * 441, 0.0);
+
+    std::vector<double> sp_rad_flat, sp_rv, sp_ro, sp_snlo_rv, sp_snlo_roq;
+    if (allow_gpu) {
+        phagen_gpu_session_begin(gpu_vram_limit_bytes);
+        sp_rad_flat.resize(static_cast<size_t>(n_species) * 441);
+        sp_rv.resize(static_cast<size_t>(n_species) * 441);
+        sp_ro.resize(static_cast<size_t>(n_species) * 441);
+        sp_snlo_rv.resize(static_cast<size_t>(n_species) * 441);
+        sp_snlo_roq.resize(static_cast<size_t>(n_species) * 441);
+        for (int s = 0; s < n_species; ++s) {
+            std::memcpy(sp_rad_flat.data() + static_cast<size_t>(s) * 441, species[s].rad.data(), 441 * sizeof(double));
+            std::memcpy(sp_rv.data() + static_cast<size_t>(s) * 441, species[s].rv.data(), 441 * sizeof(double));
+            std::memcpy(sp_ro.data() + static_cast<size_t>(s) * 441, species[s].ro.data(), 441 * sizeof(double));
+            std::memcpy(sp_snlo_rv.data() + static_cast<size_t>(s) * 441, species[s].snlo_rv.data(), 441 * sizeof(double));
+            std::memcpy(sp_snlo_roq.data() + static_cast<size_t>(s) * 441, species[s].snlo_roq.data(), 441 * sizeof(double));
+        }
+    }
+
+    auto t_molpot0 = prof_now();
+    double gpu_csr_extra_ms = 0.0;
+    bool gpu_csr_used = false;
+    bool molpot_gpu_ok = false;
+    int molpot_gpu_envs_cnt = 0;
+    int molpot_cpu_envs_cnt = 0;
+
+    if (try_gpu_csr) {
+        std::vector<PhagenGridCell> h_cells(grid.cells.size());
+        for (size_t i = 0; i < grid.cells.size(); ++i) {
+            const auto &c = grid.cells[i];
+            h_cells[i] = {
+                c.start, c.end, c.has_nonzero_crv ? 1 : 0, 0,
+                c.minx, c.maxx, c.miny, c.maxy, c.minz, c.maxz,
+                c.q_sum, c.q_abs, c.cx, c.cy, c.cz, c.rho,
+                c.px, c.py, c.pz, c.mxx, c.mxy, c.mxz, c.myy, c.myz, c.mzz, c.tr_m
+            };
+        }
+        std::vector<PhagenGridMacroCell> h_macros(grid.macro_cells.size());
+        std::vector<int> h_macro_children;
+        for (size_t i = 0; i < grid.macro_cells.size(); ++i) {
+            const auto &mc = grid.macro_cells[i];
+            int coff = static_cast<int>(h_macro_children.size());
+            int ccnt = static_cast<int>(mc.child_cells.size());
+            h_macro_children.insert(h_macro_children.end(), mc.child_cells.begin(), mc.child_cells.end());
+            h_macros[i] = {
+                coff, ccnt, mc.has_nonzero_crv ? 1 : 0, 0,
+                mc.minx, mc.maxx, mc.miny, mc.maxy, mc.minz, mc.maxz,
+                mc.q_sum, mc.q_abs, mc.cx, mc.cy, mc.cz, mc.rho,
+                mc.px, mc.py, mc.pz, mc.mxx, mc.mxy, mc.mxz, mc.myy, mc.myz, mc.mzz, mc.tr_m
+            };
+        }
+        std::vector<double> env_px(n_envs), env_py(n_envs), env_pz(n_envs), env_rlim(n_envs), env_rmax_a(n_envs);
+        for (int e = 0; e < n_envs; ++e) {
+            int a = env_rep[e];
+            env_px[e] = pos_mol[a].x;
+            env_py[e] = pos_mol[a].y;
+            env_pz[e] = pos_mol[a].z;
+            double r_max_a = species[env_sp[e]].rad[env_imax[e] - 1];
+            double r_lim = max_rad439 + r_max_a;
+            if (pot_rcut > 0.0) r_lim = std::min(r_lim, pot_rcut);
+            env_rlim[e] = r_lim;
+            env_rmax_a[e] = r_max_a;
+        }
+        t_molpot0 = prof_now();
+        int rc = phagen_gpu_molpot_grid(
+            n_species, sp_rad_flat.data(), sp_rv.data(), sp_ro.data(), sp_snlo_rv.data(), sp_snlo_roq.data(),
+            sp_r_z1_cut.data(), sp_rad437.data(), sp_rad439.data(), sp_crv.data(),
+            nat_tot, grid.gx.data(), grid.gy.data(), grid.gz.data(), grid.gsp.data(), grid.gorig.data(), grid.gcrv.data(),
+            static_cast<int>(h_cells.size()), h_cells.data(),
+            static_cast<int>(h_macros.size()), h_macros.data(),
+            static_cast<int>(h_macro_children.size()), h_macro_children.data(),
+            grid.cl_minx, grid.cl_maxx, grid.cl_miny, grid.cl_maxy, grid.cl_minz, grid.cl_maxz,
+            n_envs, env_rep.data(), env_sp.data(), env_imax.data(),
+            env_px.data(), env_py.data(), env_pz.data(), env_rlim.data(), env_rmax_a.data(),
+            zpalph_env.data(), rototl_env.data(),
+            gpu_vram_limit_bytes, precision_mode,
+            do_profile ? &gpu_csr_extra_ms : nullptr);
+        if (rc == 0) {
+            gpu_csr_used = true;
+            molpot_gpu_ok = true;
+            molpot_gpu_envs_cnt = n_envs;
+        }
+    }
+
+    std::vector<double> env_tail_slope;
+    std::vector<int> env_nbr_off;
+    std::vector<int> env_z1_end;
+    int nnbr_total = 0;
+    std::unique_ptr<int[]> nbr_sp;
+    std::unique_ptr<double[]> nbr_dist;
+    std::unique_ptr<int[]> nbr_mult;
+
+    if (!gpu_csr_used) {
+        env_tail_slope.assign(n_envs, 0.0);
+        env_nbr_off.assign(n_envs + 1, 0);
+        env_z1_end.assign(n_envs, 0);
+
+        struct PerEnvCSR {
+            double tail_slope = 0.0;
+            std::vector<int> z1_sp, z1_mult;
+            std::vector<double> z1_dist;
+            std::vector<int> z3_sp, z3_mult;
+            std::vector<double> z3_dist;
+        };
+        std::vector<PerEnvCSR> tmp_csr(n_envs);
 
     #pragma omp parallel
     {
@@ -4356,75 +4537,40 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
         }
     }
 
-    int nnbr_total = 0;
-    for (int e = 0; e < n_envs; ++e) {
-        env_tail_slope[e] = tmp_csr[e].tail_slope;
-        env_nbr_off[e] = nnbr_total;
-        nnbr_total += static_cast<int>(tmp_csr[e].z1_sp.size());
-        env_z1_end[e] = nnbr_total;
-        nnbr_total += static_cast<int>(tmp_csr[e].z3_sp.size());
-    }
-    env_nbr_off[n_envs] = nnbr_total;
-
-    std::vector<int> nbr_sp(nnbr_total);
-    std::vector<double> nbr_dist(nnbr_total);
-    std::vector<int> nbr_mult(nnbr_total);
-    #pragma omp parallel for schedule(static) if (n_envs >= 256)
-    for (int e = 0; e < n_envs; ++e) {
-        int off = env_nbr_off[e];
-        int n1 = static_cast<int>(tmp_csr[e].z1_sp.size());
-        int n3 = static_cast<int>(tmp_csr[e].z3_sp.size());
-        if (n1 > 0) {
-            std::memcpy(nbr_sp.data() + off, tmp_csr[e].z1_sp.data(), n1 * sizeof(int));
-            std::memcpy(nbr_dist.data() + off, tmp_csr[e].z1_dist.data(), n1 * sizeof(double));
-            std::memcpy(nbr_mult.data() + off, tmp_csr[e].z1_mult.data(), n1 * sizeof(int));
+        for (int e = 0; e < n_envs; ++e) {
+            env_tail_slope[e] = tmp_csr[e].tail_slope;
+            env_nbr_off[e] = nnbr_total;
+            nnbr_total += static_cast<int>(tmp_csr[e].z1_sp.size());
+            env_z1_end[e] = nnbr_total;
+            nnbr_total += static_cast<int>(tmp_csr[e].z3_sp.size());
         }
-        if (n3 > 0) {
-            std::memcpy(nbr_sp.data() + off + n1, tmp_csr[e].z3_sp.data(), n3 * sizeof(int));
-            std::memcpy(nbr_dist.data() + off + n1, tmp_csr[e].z3_dist.data(), n3 * sizeof(double));
-            std::memcpy(nbr_mult.data() + off + n1, tmp_csr[e].z3_mult.data(), n3 * sizeof(int));
+        env_nbr_off[n_envs] = nnbr_total;
+
+        if (nnbr_total > 0) {
+            nbr_sp.reset(new int[nnbr_total]);
+            nbr_dist.reset(new double[nnbr_total]);
+            nbr_mult.reset(new int[nnbr_total]);
         }
-    }
-    { std::vector<PerEnvCSR>().swap(tmp_csr); }
-
-    std::vector<double> zpalph_env(static_cast<size_t>(n_envs) * 441, 0.0);
-    std::vector<double> rototl_env(static_cast<size_t>(n_envs) * 441, 0.0);
-
-    const auto t_molpot0 = prof_now();
-    const size_t gpu_vram_limit_bytes = parse_gpu_vram_limit_bytes();
-    const bool gpu_avail = (phagen_gpu_is_built() == 1) &&
-                           (phagen_gpu_device_available(nullptr, nullptr) == 1);
-    int backend_req_mode = raw_backend_req;
-    if (backend_req_mode == 0) {
-        if (!gpu_avail) {
-            backend_req_mode = 1;
-        } else if (precision_mode == PHAGEN_PRECISION_SINGLE) {
-            backend_req_mode = 2;
-        } else if (phagen_gpu_has_fast_fp64() == 1) {
-            backend_req_mode = (n_envs < 32 && static_cast<size_t>(kxe) * n_envs < 64) ? 1 : 2;
-        } else {
-            const size_t est_tasks = static_cast<size_t>(kxe) * static_cast<size_t>(n_envs);
-            const int omp_thr = omp_get_max_threads();
-            if (n_envs < 128 && est_tasks < 512) {
-                backend_req_mode = (omp_thr >= 2)
-                    ? 1
-                    : ((precision_mode == PHAGEN_PRECISION_MIXED && (n_envs >= 24 || est_tasks >= 64))
-                        ? 2
-                        : ((n_envs >= 64 || est_tasks >= 128) ? 3 : 1));
-            } else {
-                backend_req_mode = (omp_thr >= 2)
-                    ? 3
-                    : ((precision_mode == PHAGEN_PRECISION_MIXED) ? 2 : 3);
+        #pragma omp parallel for schedule(static) if (n_envs >= 256)
+        for (int e = 0; e < n_envs; ++e) {
+            int off = env_nbr_off[e];
+            int n1 = static_cast<int>(tmp_csr[e].z1_sp.size());
+            int n3 = static_cast<int>(tmp_csr[e].z3_sp.size());
+            if (n1 > 0) {
+                std::memcpy(nbr_sp.get() + off, tmp_csr[e].z1_sp.data(), n1 * sizeof(int));
+                std::memcpy(nbr_dist.get() + off, tmp_csr[e].z1_dist.data(), n1 * sizeof(double));
+                std::memcpy(nbr_mult.get() + off, tmp_csr[e].z1_mult.data(), n1 * sizeof(int));
             }
+            if (n3 > 0) {
+                std::memcpy(nbr_sp.get() + off + n1, tmp_csr[e].z3_sp.data(), n3 * sizeof(int));
+                std::memcpy(nbr_dist.get() + off + n1, tmp_csr[e].z3_dist.data(), n3 * sizeof(double));
+                std::memcpy(nbr_mult.get() + off + n1, tmp_csr[e].z3_mult.data(), n3 * sizeof(int));
+            }
+            tmp_csr[e] = PerEnvCSR();
         }
+        { std::vector<PerEnvCSR>().swap(tmp_csr); }
+        t_molpot0 = prof_now();
     }
-    const bool allow_gpu = (backend_req_mode != 1) && gpu_avail;
-
-    // Pre-allocate Stage A outputs so CPU workers can fuse MOLPOT + post-MOLPOT in cache.
-    std::vector<double> rsc_env(n_envs, 0.0);
-    std::vector<double> vcoul_env(static_cast<size_t>(n_envs) * 441, 0.0);
-    std::vector<double> beta_env(static_cast<size_t>(n_envs) * 441, 0.0);
-    std::vector<double> gamma_env(static_cast<size_t>(n_envs) * 441, 0.0);
 
     const bool use_molpot_cheb_global = phagen_molpot_cheb_enabled() != 0;
     const bool use_molpot_z3_global = phagen_molpot_z3_enabled() != 0;
@@ -5019,33 +5165,16 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
         rsc_env[e] = rsc_val;
     };
 
-    std::vector<double> sp_rad_flat, sp_rv, sp_ro, sp_snlo_rv, sp_snlo_roq;
-    if (allow_gpu) {
-        phagen_gpu_session_begin(gpu_vram_limit_bytes);
-        sp_rad_flat.resize(static_cast<size_t>(n_species) * 441);
-        sp_rv.resize(static_cast<size_t>(n_species) * 441);
-        sp_ro.resize(static_cast<size_t>(n_species) * 441);
-        sp_snlo_rv.resize(static_cast<size_t>(n_species) * 441);
-        sp_snlo_roq.resize(static_cast<size_t>(n_species) * 441);
-        for (int s = 0; s < n_species; ++s) {
-            std::memcpy(sp_rad_flat.data() + static_cast<size_t>(s) * 441, species[s].rad.data(), 441 * sizeof(double));
-            std::memcpy(sp_rv.data() + static_cast<size_t>(s) * 441, species[s].rv.data(), 441 * sizeof(double));
-            std::memcpy(sp_ro.data() + static_cast<size_t>(s) * 441, species[s].ro.data(), 441 * sizeof(double));
-            std::memcpy(sp_snlo_rv.data() + static_cast<size_t>(s) * 441, species[s].snlo_rv.data(), 441 * sizeof(double));
-            std::memcpy(sp_snlo_roq.data() + static_cast<size_t>(s) * 441, species[s].snlo_roq.data(), 441 * sizeof(double));
-        }
-    }
-
-    bool molpot_gpu_ok = false;
-    int molpot_gpu_envs_cnt = 0;
-    int molpot_cpu_envs_cnt = 0;
-    if (allow_gpu && backend_req_mode == 2) {
+    if (gpu_csr_used) {
+        #pragma omp parallel for schedule(dynamic, 4)
+        for (int e = 0; e < n_envs; ++e) post_molpot_env(e);
+    } else if (allow_gpu && backend_req_mode == 2) {
         int rc = phagen_gpu_molpot(
             n_species, sp_rad_flat.data(), sp_rv.data(), sp_ro.data(),
             sp_snlo_rv.data(), sp_snlo_roq.data(),
             n_envs, env_sp.data(), env_imax.data(), env_tail_slope.data(),
             env_nbr_off.data(), env_z1_end.data(),
-            nbr_sp.data(), nbr_dist.data(), nbr_mult.data(),
+            nbr_sp.get(), nbr_dist.get(), nbr_mult.get(),
             zpalph_env.data(), rototl_env.data(), gpu_vram_limit_bytes, precision_mode);
         if (rc == 0) {
             molpot_gpu_ok = true;
@@ -5085,7 +5214,7 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
                     sp_snlo_rv.data(), sp_snlo_roq.data(),
                     take, env_sp.data() + beg, env_imax.data() + beg, env_tail_slope.data() + beg,
                     sub_nbr_off.data(), sub_z1_end.data(),
-                    nbr_sp.data() + base, nbr_dist.data() + base, nbr_mult.data() + base,
+                    nbr_sp.get() + base, nbr_dist.get() + base, nbr_mult.get() + base,
                     zpalph_env.data() + static_cast<size_t>(beg) * 441,
                     rototl_env.data() + static_cast<size_t>(beg) * 441,
                     gpu_vram_limit_bytes, precision_mode);
@@ -7520,6 +7649,8 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
 
     const auto t_end = prof_now();
     if (do_profile) {
+        const double ms_csr = prof_ms(t_csr0, t_molpot0) + gpu_csr_extra_ms;
+        const double ms_molpot = std::max(0.0, prof_ms(t_molpot0, t_rs0) - gpu_csr_extra_ms);
         std::fprintf(stderr,
                      "[phagen_profile] N=%d M_env=%d C_proto=%d E=%d gpu=%d "
                      "mode=%d prec=%d molpot_g=%d/%d cont_g=%d/%d "
@@ -7532,7 +7663,7 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
                      g_last_phagen_stats.cont_gpu_units.load(std::memory_order_relaxed), kxe * n_centers,
                      prof_ms(t_start, t_atom0), prof_ms(t_atom0, t_grid0),
                      prof_ms(t_grid0, t_dedup0), prof_ms(t_dedup0, t_csr0),
-                     prof_ms(t_csr0, t_molpot0), prof_ms(t_molpot0, t_rs0),
+                     ms_csr, ms_molpot,
                      prof_ms(t_rs0, t_llmesh0), prof_ms(t_llmesh0, t_llmesh1),
                      ms_vxc, ms_vrel, ms_cont, ms_rad,
                      prof_ms(t_io0, t_plot0), prof_ms(t_plot0, t_f35_0), prof_ms(t_f35_0, t_end),
