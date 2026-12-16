@@ -1,7 +1,7 @@
 {
   "title": "MsSpec Fast PHAGEN: OpenMP & CUDA Accelerated Muffin-Tin Potential and Scattering T-Matrix Solver",
   "description": "Standalone OpenMP C++ and CUDA GPU acceleration for the PHAGEN scattering-phase and radial-matrix engine inside MsSpec, featuring double/mixed/single precision control, deterministic CPU+GPU dynamic hybrid work-stealing, Smart 'auto' hardware dispatch, hash-verified PHAGEN caching, and 8-digit cluster support up to 10,000+ atoms.",
-  "license": "GPL-3.0-or-later",
+  "license": "gpl-3.0-or-later",
   "upload_type": "software",
   "creators": [
     {
@@ -23,12 +23,7 @@
   ],
   "grants": [
     {
-      "code": "101073486",
-      "funder": {
-        "doi": "10.13039/100018693",
-        "name": "European Commission"
-      },
-      "title": "HORIZON-MSCA-2021-DN-01 — European Electron Spectroscopy Laboratory (EUSpecLab)"
+      "id": "00k4n6c32::101073486"
     }
   ]
 }
