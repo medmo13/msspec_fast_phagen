@@ -2226,6 +2226,10 @@ extern "C" int phagen_csr_prune_enabled(void) {
     return env_is_false("MSSPEC_PHAGEN_CSR_PRUNE") ? 0 : 1;
 }
 
+extern "C" int phagen_plot_cache_enabled(void) {
+    return env_is_false("MSSPEC_PHAGEN_PLOT_CACHE") ? 0 : 1;
+}
+
 extern "C" int phagen_vxc_compact_enabled(void) {
     return env_is_false("MSSPEC_PHAGEN_VXC_COMPACT") ? 0 : 1;
 }
@@ -7159,6 +7163,22 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
             unique_entries.push_back(e);
         }
 
+        const bool use_rad_cache = phagen_plot_cache_enabled() != 0;
+        std::vector<std::vector<std::string>> sp_rad_prefix;
+        if (use_rad_cache) {
+            sp_rad_prefix.resize(n_species);
+            for (int s = 0; s < n_species; ++s) {
+                sp_rad_prefix[s].resize(441);
+                for (int k = 1; k < 441; ++k) {
+                    std::string &p = sp_rad_prefix[s][k];
+                    p.reserve(28);
+                    append_spaces(p, 2);
+                    append_sci_upper(p, species[s].rad[k], 16, 24);
+                    append_spaces(p, 2);
+                }
+            }
+        }
+
         const int nu = static_cast<int>(unique_entries.size());
         std::vector<std::string> plot_chunks(nu);
         #pragma omp parallel for schedule(dynamic, 8) if (nu >= 32)
@@ -7181,12 +7201,17 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
                                      sym, e.dist, rx_rel, ry_rel, rz_rel);
             if (hlen > 0) s.append(hdr, static_cast<size_t>(hlen));
 
-            const auto &sp = species[center_sp[c]];
+            const int sp_idx = center_sp[c];
+            const auto &sp = species[sp_idx];
             const double *vc = vcoul_env.data() + static_cast<size_t>(center_env[c]) * 441;
             for (int k = 1; k <= km; ++k) {
-                append_spaces(s, 2);
-                append_sci_upper(s, sp.rad[k], 16, 24);
-                append_spaces(s, 2);
+                if (use_rad_cache) {
+                    s.append(sp_rad_prefix[sp_idx][k]);
+                } else {
+                    append_spaces(s, 2);
+                    append_sci_upper(s, sp.rad[k], 16, 24);
+                    append_spaces(s, 2);
+                }
                 append_sci_upper(s, vc[k], 16, 24);
                 s.push_back('\n');
             }
