@@ -1790,6 +1790,203 @@ struct NaturalLogSpline {
     }
 };
 
+// Self-certifying 64-panel degree-7 Chebyshev-Clenshaw Hedin-Lundqvist V_xc evaluator (IDEA-068)
+constexpr int VXC_CHEB_PANELS = 64;
+constexpr int VXC_CHEB_NODES = 8;
+constexpr int VXC_CHEB_MAX_REFINE = 4;
+constexpr int VXC_CHEB_SUB = 8;
+constexpr double VXC_CHEB_RS_MIN = 1.0e-4;
+constexpr double VXC_CHEB_RS_MAX = 16.0;
+constexpr double VXC_CHEB_BUILD_EPS = 1.0e-8;
+constexpr double VXC_CHEB_TAU_CERT = 1.0e-5;
+
+inline thread_local int g_vxc_cheb_override = -1;
+
+struct ScopedVxcChebOverride {
+    int prev;
+    explicit ScopedVxcChebOverride(int mode) : prev(g_vxc_cheb_override) {
+        g_vxc_cheb_override = mode;
+    }
+    ~ScopedVxcChebOverride() { g_vxc_cheb_override = prev; }
+};
+
+inline double eval_hl_dimless_d(double rsp, double eken, double a_hl, double eps) {
+    constexpr double eta2 = ETA_VXC * ETA_VXC;
+    double ef = 1.0 / ((a_hl * rsp) * (a_hl * rsp));
+    double xk = (eken < 0.0) ? 1.0 : std::sqrt(1.0 + eken / ef);
+    double wp2 = 4.0 * a_hl * rsp / (3.0 * PI);
+    double xk2 = xk * xk;
+    double xkp = xk + 1.0;
+    double xkm = xk - 1.0;
+    double xkpi = 1.0 / xkp;
+    HedinParams hp{wp2, xk, 0.5 * xk2, eta2};
+    double vsex = 0.75 * wp2 * wp2 / xk * gauss_adapt(f2_fn, xkm, xkp, eps, hp);
+    double vch1 = gauss_adapt(f3_fn, 0.0, xkp, eps, hp);
+    double vch2 = gauss_adapt(f1_fn, 0.0, xkpi, eps, hp);
+    double vch = 0.75 * wp2 * wp2 / xk * (vch1 + vch2);
+    return vsex + vch;
+}
+
+inline double clenshaw8_d(double t, const double *c) {
+    const double two_t = 2.0 * t;
+    double b1 = 0.0, b2 = 0.0;
+    for (int k = 7; k >= 1; --k) {
+        double b0 = c[k] + two_t * b1 - b2;
+        b2 = b1;
+        b1 = b0;
+    }
+    return c[0] + t * b1 - b2;
+}
+
+struct HlChebTable {
+    double umin = 0.0;
+    double umax = 0.0;
+    double inv_h = 0.0;
+    bool valid = false;
+    std::array<double, VXC_CHEB_PANELS * VXC_CHEB_NODES> coeffs{};
+    std::array<unsigned char, VXC_CHEB_PANELS> panel_ok{};
+    std::array<double, VXC_CHEB_MAX_REFINE * VXC_CHEB_SUB * VXC_CHEB_NODES> fine_coeffs{};
+    std::array<unsigned char, VXC_CHEB_MAX_REFINE * VXC_CHEB_SUB> fine_ok{};
+
+    void build(double eken, double rs_min = VXC_CHEB_RS_MIN, double rs_max = VXC_CHEB_RS_MAX) {
+        static const double a_hl = std::pow(4.0 / (9.0 * PI), OT_VXC);
+        umin = std::log(rs_min);
+        umax = std::log(rs_max);
+        double h = (umax - umin) / static_cast<double>(VXC_CHEB_PANELS);
+        inv_h = (h > 0.0) ? (1.0 / h) : 0.0;
+        phagen_build_hl_cheb_table(
+            rs_min, rs_max, eken, a_hl,
+            coeffs.data(), panel_ok.data(), fine_coeffs.data(), fine_ok.data());
+        valid = (h > 0.0);
+    }
+
+    inline bool eval(double rsp, double eken, double &out_re) const {
+        if (!valid) return false;
+        const double u = std::log(rsp);
+        if (u < umin || u > umax) return false;
+        const double pos = (u - umin) * inv_h;
+        int p = static_cast<int>(pos);
+        if (p < 0) p = 0;
+        if (p >= VXC_CHEB_PANELS) p = VXC_CHEB_PANELS - 1;
+        const unsigned char status = panel_ok[p];
+        if (status == 0) return false;
+        const double frac = pos - static_cast<double>(p);
+        const double *c_ptr = nullptr;
+        double t = 0.0;
+        if (status == 1) {
+            t = 2.0 * frac - 1.0;
+            c_ptr = coeffs.data() + p * VXC_CHEB_NODES;
+        } else {
+            const int slot = static_cast<int>(status) - 2;
+            const double fsub = frac * static_cast<double>(VXC_CHEB_SUB);
+            int s = static_cast<int>(fsub);
+            if (s < 0) s = 0;
+            if (s >= VXC_CHEB_SUB) s = VXC_CHEB_SUB - 1;
+            const int fidx = slot * VXC_CHEB_SUB + s;
+            if (!fine_ok[fidx]) return false;
+            t = 2.0 * (fsub - static_cast<double>(s)) - 1.0;
+            c_ptr = fine_coeffs.data() + fidx * VXC_CHEB_NODES;
+        }
+        const double g_val = clenshaw8_d(t, c_ptr);
+
+        static const double a_hl = std::pow(4.0 / (9.0 * PI), OT_VXC);
+        constexpr double eta2 = ETA_VXC * ETA_VXC;
+        const double ef = 1.0 / ((a_hl * rsp) * (a_hl * rsp));
+        const double xk = (eken < 0.0) ? 1.0 : std::sqrt(1.0 + eken / ef);
+        const double wp2 = 4.0 * a_hl * rsp / (3.0 * PI);
+        const double flg = std::log((xk + 1.0 + eta2) / (xk - 1.0 + eta2));
+        const double vedx = 1.5 * wp2 * (1.0 + (1.0 - xk * xk) / xk * 0.5 * flg);
+        out_re = -ef * (vedx + g_val);
+        return true;
+    }
+};
+
+extern "C" int phagen_vxc_cheb_enabled(void) {
+    return env_is_false("MSSPEC_PHAGEN_VXC_CHEB") ? 0 : 1;
+}
+
+extern "C" int phagen_vxc_cheb_should_use(int local_n_envs) {
+    if (!phagen_vxc_cheb_enabled()) return 0;
+    if (g_vxc_cheb_override >= 0) return g_vxc_cheb_override;
+    return (local_n_envs >= 16) ? 1 : 0;
+}
+
+extern "C" void phagen_build_hl_cheb_table(
+    double rs_min,
+    double rs_max,
+    double eken,
+    double a_hl,
+    double *out_coeffs,
+    unsigned char *out_panel_ok,
+    double *out_fine_coeffs,
+    unsigned char *out_fine_ok) {
+    const double umin = std::log(rs_min);
+    const double umax = std::log(rs_max);
+    const double h = (umax - umin) / static_cast<double>(VXC_CHEB_PANELS);
+    static const struct ChebTables {
+        std::array<double, VXC_CHEB_NODES> t_nodes{};
+        std::array<double, VXC_CHEB_NODES * VXC_CHEB_NODES> cmat{};
+        ChebTables() {
+            const double inv_m = 1.0 / static_cast<double>(VXC_CHEB_NODES);
+            for (int j = 0; j < VXC_CHEB_NODES; ++j) {
+                const double theta = (static_cast<double>(j) + 0.5) * PI * inv_m;
+                t_nodes[j] = std::cos(theta);
+                for (int k = 0; k < VXC_CHEB_NODES; ++k) {
+                    const double scale = (k == 0) ? inv_m : (2.0 * inv_m);
+                    cmat[k * VXC_CHEB_NODES + j] = scale * std::cos(static_cast<double>(k) * theta);
+                }
+            }
+        }
+    } tbl;
+
+    auto fit_panel = [&](double u_lo, double width, double *c_out) -> unsigned char {
+        double vals[VXC_CHEB_NODES];
+        for (int j = 0; j < VXC_CHEB_NODES; ++j) {
+            const double u = u_lo + 0.5 * width * (tbl.t_nodes[j] + 1.0);
+            vals[j] = eval_hl_dimless_d(std::exp(u), eken, a_hl, VXC_CHEB_BUILD_EPS);
+        }
+        for (int k = 0; k < VXC_CHEB_NODES; ++k) {
+            double acc = 0.0;
+            for (int j = 0; j < VXC_CHEB_NODES; ++j) {
+                acc += tbl.cmat[k * VXC_CHEB_NODES + j] * vals[j];
+            }
+            c_out[k] = acc;
+        }
+        const double tail = (std::abs(c_out[6]) + std::abs(c_out[7])) / std::max(std::abs(c_out[0]), 1.0e-12);
+        return (tail <= VXC_CHEB_TAU_CERT) ? 1 : 0;
+    };
+
+    #pragma omp parallel for schedule(static) if (!omp_in_parallel())
+    for (int p = 0; p < VXC_CHEB_PANELS; ++p) {
+        const double u0 = umin + static_cast<double>(p) * h;
+        out_panel_ok[p] = fit_panel(u0, h, out_coeffs + p * VXC_CHEB_NODES);
+    }
+
+    if (out_fine_coeffs && out_fine_ok) {
+        int refine_panels[VXC_CHEB_MAX_REFINE];
+        int n_ref = 0;
+        for (int p = 0; p < VXC_CHEB_PANELS; ++p) {
+            if (out_panel_ok[p] == 0 && n_ref < VXC_CHEB_MAX_REFINE) {
+                out_panel_ok[p] = static_cast<unsigned char>(2 + n_ref);
+                refine_panels[n_ref] = p;
+                ++n_ref;
+            }
+        }
+        if (n_ref > 0) {
+            const double h_sub = h / static_cast<double>(VXC_CHEB_SUB);
+            const int total_sub = n_ref * VXC_CHEB_SUB;
+            #pragma omp parallel for schedule(static) if (!omp_in_parallel())
+            for (int idx = 0; idx < total_sub; ++idx) {
+                const int slot = idx / VXC_CHEB_SUB;
+                const int s = idx % VXC_CHEB_SUB;
+                const int p = refine_panels[slot];
+                const double u_sub = umin + static_cast<double>(p) * h + static_cast<double>(s) * h_sub;
+                out_fine_ok[idx] = fit_panel(u_sub, h_sub, out_fine_coeffs + idx * VXC_CHEB_NODES);
+            }
+        }
+    }
+}
+
 // Spherical Bessel CSBF matching phagen_scf.f
 void csbf(std::complex<double> x0, std::complex<double> y0, int max_n,
           std::complex<double> *sbf, std::complex<double> *dsbf) {
@@ -5176,6 +5373,14 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
                                  static_cast<size_t>(kxe) * n_envs > 16);
         const bool h_guard_vxc = (precision_mode != PHAGEN_PRECISION_SINGLE);
         const bool h_pipe_fp32 = (precision_mode == PHAGEN_PRECISION_SINGLE);
+        const bool h_use_cheb = (irho != 0) && (nedhlp == 0) && (phagen_vxc_cheb_should_use(n_envs) != 0);
+
+        std::vector<HlChebTable> cheb_all(h_use_cheb ? kxe : 0);
+        if (h_use_cheb) {
+            for (int ie = 0; ie < kxe; ++ie) {
+                cheb_all[ie].build(eken_all[ie]);
+            }
+        }
 
         std::vector<double> ref_vxc_re, ref_vxc_im;
         if (irho != 0) {
@@ -5242,9 +5447,15 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
                 double vi = cfg.gamma;
                 if (irho != 0) {
                     double rsp = rsv[k];
+                    double re_cheb = 0.0;
                     if (k <= km_ref && std::abs(rsp - rs_ref[k]) <= 1.0e-9 * rs_ref[k]) {
                         vr += re_ref[k];
                         if (imvhl != 0) vi += im_ref[k];
+                    } else if (h_use_cheb && cheb_all[ie].eval(rsp, eken, re_cheb)) {
+                        vr += re_cheb;
+                        if (imvhl != 0) {
+                            vi += h_vxc_fp32 ? eval_hl_imag32(rsp, eken) : eval_hl_imag(rsp, eken);
+                        }
                     } else {
                         double re_xc = 0.0;
                         if (h_vxc_fp32) eval_hl_real32_scalar(rsp, eken, nedhlp, re_xc, h_guard_vxc);
@@ -5617,22 +5828,26 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
                         sub_tmat_a.assign(static_cast<size_t>(kxe) * sub_nc * sub_l_stride, {0.0, 0.0});
                     }
 
-                    int rc = phagen_gpu_vxc_llmesh_vrel_continuum(
-                        rel_mode, n_species, sp_rad_flat.data(), sub_n_envs,
-                        env_sp.data() + beg, env_z.data() + beg, env_kmax_max.data() + beg,
-                        vcoul_env.data() + static_cast<size_t>(beg) * 441,
-                        (irho != 0) ? (rs_vxc_env.data() + static_cast<size_t>(beg) * 441) : nullptr,
-                        irho, imvhl, nedhlp, cfg.gamma, vcons, eftr, rsint,
-                        sub_nc, sub_center_sp.data(), sub_center_env.data(), sub_center_z.data(),
-                        sub_kmax_hs.data(), sub_rs_mt.data(), sub_kmx_ll.data(), sub_kplx_ll.data(),
-                        sub_hx_ll.data(), rx_stride, llm_alpha, llm_beta,
-                        kxe, e_ryd.data(), sub_lmax_ie_ia.data(), sub_max_lmax,
-                        0,
-                        sub_ev_re.data(), reinterpret_cast<double *>(sub_xe.data()),
-                        reinterpret_cast<double *>(sub_tmat_p.data()),
-                        (rel_mode == 2) ? reinterpret_cast<double *>(sub_tmat_a.data()) : nullptr,
-                        nullptr, nullptr, nullptr, nullptr,
-                        gpu_vram_limit_bytes, precision_mode);
+                    int rc = 0;
+                    {
+                        ScopedVxcChebOverride cheb_scope(h_use_cheb ? 1 : 0);
+                        rc = phagen_gpu_vxc_llmesh_vrel_continuum(
+                            rel_mode, n_species, sp_rad_flat.data(), sub_n_envs,
+                            env_sp.data() + beg, env_z.data() + beg, env_kmax_max.data() + beg,
+                            vcoul_env.data() + static_cast<size_t>(beg) * 441,
+                            (irho != 0) ? (rs_vxc_env.data() + static_cast<size_t>(beg) * 441) : nullptr,
+                            irho, imvhl, nedhlp, cfg.gamma, vcons, eftr, rsint,
+                            sub_nc, sub_center_sp.data(), sub_center_env.data(), sub_center_z.data(),
+                            sub_kmax_hs.data(), sub_rs_mt.data(), sub_kmx_ll.data(), sub_kplx_ll.data(),
+                            sub_hx_ll.data(), rx_stride, llm_alpha, llm_beta,
+                            kxe, e_ryd.data(), sub_lmax_ie_ia.data(), sub_max_lmax,
+                            0,
+                            sub_ev_re.data(), reinterpret_cast<double *>(sub_xe.data()),
+                            reinterpret_cast<double *>(sub_tmat_p.data()),
+                            (rel_mode == 2) ? reinterpret_cast<double *>(sub_tmat_a.data()) : nullptr,
+                            nullptr, nullptr, nullptr, nullptr,
+                            gpu_vram_limit_bytes, precision_mode);
+                    }
                     if (rc == 0) {
                         for (int ie = 0; ie < kxe; ++ie) {
                             for (int sc = 0; sc < sub_nc; ++sc) {
@@ -5732,6 +5947,8 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
 
     const bool guard_vxc = (precision_mode != PHAGEN_PRECISION_SINGLE);
     const bool pipe_fp32 = (precision_mode == PHAGEN_PRECISION_SINGLE);
+    const bool use_vxc_cheb_cpu = !use_hl_spline && (irho != 0) && (nedhlp == 0) &&
+                                  (phagen_vxc_cheb_should_use(n_envs) != 0);
     t_llmesh1 = prof_now();
     for (int e0 = 0; e0 < kxe; e0 += static_cast<int>(max_e_batch)) {
         int nb_e = std::min(kxe - e0, static_cast<int>(max_e_batch));
@@ -5746,6 +5963,7 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
 
             std::vector<double> eken_sub(sub_ne);
             std::vector<NaturalLogSpline> splines_sub(sub_ne);
+            std::vector<HlChebTable> cheb_sub(use_vxc_cheb_cpu ? sub_ne : 0);
             for (int sb = 0; sb < sub_ne; ++sb) {
                 int ie = e0 + be0 + sb;
                 double e_val = e_ryd[ie];
@@ -5757,6 +5975,8 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
                     if (imvhl != 0) im_int = eval_hl_imag(rsint, eken);
                     if (use_hl_spline && nedhlp == 0 && rs_max > rs_min) {
                         splines_sub[sb].build(rs_min, rs_max, 512, eken, 0);
+                    } else if (use_vxc_cheb_cpu) {
+                        cheb_sub[sb].build(eken);
                     }
                 }
                 std::complex<double> vcon_e(vcons + re_int, im_int + cfg.gamma);
@@ -5819,12 +6039,18 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
                     double vi = cfg.gamma;
                     if (irho != 0) {
                         double rsp = rsv[k];
+                        double re_cheb = 0.0;
                         if (use_hl_spline && nedhlp == 0 && rs_max > rs_min) {
                             vr += splines_sub[sb].eval(rsp);
                             if (imvhl != 0) vi += eval_hl_imag(rsp, eken);
                         } else if (k <= km_ref && std::abs(rsp - rs_ref[k]) <= 1.0e-9 * rs_ref[k]) {
                             vr += re_ref[k];
                             if (imvhl != 0) vi += im_ref[k];
+                        } else if (use_vxc_cheb_cpu && cheb_sub[sb].eval(rsp, eken, re_cheb)) {
+                            vr += re_cheb;
+                            if (imvhl != 0) {
+                                vi += vxc_use_fp32 ? eval_hl_imag32(rsp, eken) : eval_hl_imag(rsp, eken);
+                            }
                         } else {
                             double re_xc = 0.0;
                             if (vxc_use_fp32) eval_hl_real32_scalar(rsp, eken, nedhlp, re_xc, guard_vxc);

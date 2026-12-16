@@ -1847,6 +1847,121 @@ __global__ void kernel_vxc_ref(
     }
 }
 
+constexpr int kVxcChebPanels = 64;
+constexpr int kVxcChebNodes = 8;
+constexpr int kVxcChebMaxRefine = 4;
+constexpr int kVxcChebSub = 8;
+constexpr double kVxcChebRsMin = 1.0e-4;
+constexpr double kVxcChebRsMax = 16.0;
+
+__device__ __forceinline__ const double* vxc_cheb_lookup(
+    double rsp,
+    double cheb_umin,
+    double cheb_umax,
+    double cheb_inv_h,
+    const double* cheb_c,
+    const unsigned char* cheb_ok,
+    const double* cheb_fc,
+    const unsigned char* cheb_fok,
+    double& t_out) {
+    if (!cheb_ok) return nullptr;
+    const double u = log(rsp);
+    if (u < cheb_umin || u > cheb_umax) return nullptr;
+    const double pos = (u - cheb_umin) * cheb_inv_h;
+    int p = static_cast<int>(pos);
+    if (p < 0) p = 0;
+    if (p >= kVxcChebPanels) p = kVxcChebPanels - 1;
+    const unsigned char status = cheb_ok[p];
+    if (status == 0) return nullptr;
+    const double frac = pos - static_cast<double>(p);
+    if (status == 1) {
+        t_out = 2.0 * frac - 1.0;
+        return cheb_c ? (cheb_c + p * kVxcChebNodes) : reinterpret_cast<const double*>(1);
+    }
+    const int slot = static_cast<int>(status) - 2;
+    const double fsub = frac * static_cast<double>(kVxcChebSub);
+    int s = static_cast<int>(fsub);
+    if (s < 0) s = 0;
+    if (s >= kVxcChebSub) s = kVxcChebSub - 1;
+    const int fidx = slot * kVxcChebSub + s;
+    if (!cheb_fok || !cheb_fok[fidx]) return nullptr;
+    t_out = 2.0 * (fsub - static_cast<double>(s)) - 1.0;
+    return cheb_fc ? (cheb_fc + fidx * kVxcChebNodes) : reinterpret_cast<const double*>(1);
+}
+
+__device__ __forceinline__ bool eval_hl_cheb_d(
+    double rsp,
+    double eken,
+    double a_hl,
+    double cheb_umin,
+    double cheb_umax,
+    double cheb_inv_h,
+    const double* cheb_c,
+    const unsigned char* cheb_ok,
+    const double* cheb_fc,
+    const unsigned char* cheb_fok,
+    double& out_re) {
+    double t = 0.0;
+    const double* c = vxc_cheb_lookup(rsp, cheb_umin, cheb_umax, cheb_inv_h, cheb_c, cheb_ok, cheb_fc, cheb_fok, t);
+    if (!c) return false;
+    const double two_t = 2.0 * t;
+    double b1 = 0.0, b2 = 0.0;
+    #pragma unroll
+    for (int k = 7; k >= 1; --k) {
+        const double b0 = __ldg(&c[k]) + two_t * b1 - b2;
+        b2 = b1;
+        b1 = b0;
+    }
+    const double g_val = __ldg(&c[0]) + t * b1 - b2;
+    constexpr double eta2 = kEtaVxc * kEtaVxc;
+    const double ef = 1.0 / ((a_hl * rsp) * (a_hl * rsp));
+    const double xk = (eken < 0.0) ? 1.0 : sqrt(1.0 + eken / ef);
+    const double wp2 = 4.0 * a_hl * rsp / (3.0 * kPi);
+    const double flg = log((xk + 1.0 + eta2) / (xk - 1.0 + eta2));
+    const double vedx = 1.5 * wp2 * (1.0 + (1.0 - xk * xk) / xk * 0.5 * flg);
+    out_re = -ef * (vedx + g_val);
+    return true;
+}
+
+__device__ __forceinline__ bool eval_hl_cheb_f32(
+    double rsp_d,
+    double eken_d,
+    double a_hl_d,
+    double cheb_umin,
+    double cheb_umax,
+    double cheb_inv_h,
+    const double* cheb_c,
+    const unsigned char* cheb_ok,
+    const double* cheb_fc,
+    const unsigned char* cheb_fok,
+    double& out_re) {
+    double t_d = 0.0;
+    const double* c = vxc_cheb_lookup(rsp_d, cheb_umin, cheb_umax, cheb_inv_h, cheb_c, cheb_ok, cheb_fc, cheb_fok, t_d);
+    if (!c) return false;
+    const float t = static_cast<float>(t_d);
+    const float two_t = 2.0f * t;
+    float b1 = 0.0f, b2 = 0.0f;
+    #pragma unroll
+    for (int k = 7; k >= 1; --k) {
+        const float b0 = static_cast<float>(__ldg(&c[k])) + two_t * b1 - b2;
+        b2 = b1;
+        b1 = b0;
+    }
+    const float g_val = static_cast<float>(__ldg(&c[0])) + t * b1 - b2;
+    constexpr float eta2 = 1.0e-6f;
+    constexpr float pi_f = static_cast<float>(kPi);
+    const float rsp = static_cast<float>(rsp_d);
+    const float eken = static_cast<float>(eken_d);
+    const float a_f = static_cast<float>(a_hl_d);
+    const float ef = 1.0f / ((a_f * rsp) * (a_f * rsp));
+    const float xk = (eken < 0.0f) ? 1.0f : sqrtf(1.0f + eken / ef);
+    const float wp2 = 4.0f * a_f * rsp / (3.0f * pi_f);
+    const float flg = __logf((xk + 1.0f + eta2) / (xk - 1.0f + eta2));
+    const float vedx = 1.5f * wp2 * (1.0f + (1.0f - xk * xk) / xk * 0.5f * flg);
+    out_re = -static_cast<double>(ef * (vedx + g_val));
+    return true;
+}
+
 __global__ void kernel_vxc(
     int sub_ne,
     int n_envs,
@@ -1861,6 +1976,13 @@ __global__ void kernel_vxc(
     const double* __restrict__ ref_re,
     const double* __restrict__ ref_im,
     const double* __restrict__ eken_arr,
+    const double* __restrict__ cheb_c_all,
+    const unsigned char* __restrict__ cheb_ok_all,
+    const double* __restrict__ cheb_fc_all,
+    const unsigned char* __restrict__ cheb_fok_all,
+    double cheb_umin,
+    double cheb_umax,
+    double cheb_inv_h,
     int irho,
     int imvhl,
     int nedhlp,
@@ -1888,15 +2010,32 @@ __global__ void kernel_vxc(
     const double* rsv = (irho != 0) ? (rs_vxc_env + static_cast<size_t>(e) * 441) : nullptr;
     const double* rs_ref = (ref_e >= 0) ? (rs_vxc_env + static_cast<size_t>(ref_e) * 441) : nullptr;
     const size_t ref_off = (ref_e >= 0) ? ((static_cast<size_t>(sb) * n_species + s) * 441) : 0;
+    const double* cheb_c = cheb_c_all ? (cheb_c_all + static_cast<size_t>(sb) * kVxcChebPanels * kVxcChebNodes) : nullptr;
+    const unsigned char* cheb_ok = cheb_ok_all ? (cheb_ok_all + static_cast<size_t>(sb) * kVxcChebPanels) : nullptr;
+    const double* cheb_fc = cheb_fc_all ? (cheb_fc_all + static_cast<size_t>(sb) * kVxcChebMaxRefine * kVxcChebSub * kVxcChebNodes) : nullptr;
+    const unsigned char* cheb_fok = cheb_fok_all ? (cheb_fok_all + static_cast<size_t>(sb) * kVxcChebMaxRefine * kVxcChebSub) : nullptr;
 
     for (int k = 1 + threadIdx.x; k <= km; k += blockDim.x) {
         double vr = __ldg(&vc[k]);
         double vi = gamma_val;
         if (irho != 0) {
             const double rsp = __ldg(&rsv[k]);
+            double re_cheb = 0.0;
+            const bool cheb_hit = (k <= km_ref && fabs(rsp - __ldg(&rs_ref[k])) <= 1.0e-9 * __ldg(&rs_ref[k]))
+                ? false
+                : ((prec_mode == PHAGEN_PRECISION_SINGLE)
+                    ? eval_hl_cheb_f32(rsp, eken, a_hl, cheb_umin, cheb_umax, cheb_inv_h, cheb_c, cheb_ok, cheb_fc, cheb_fok, re_cheb)
+                    : eval_hl_cheb_d(rsp, eken, a_hl, cheb_umin, cheb_umax, cheb_inv_h, cheb_c, cheb_ok, cheb_fc, cheb_fok, re_cheb));
             if (k <= km_ref && fabs(rsp - __ldg(&rs_ref[k])) <= 1.0e-9 * __ldg(&rs_ref[k])) {
                 vr += __ldg(&ref_re[ref_off + k]);
                 if (imvhl != 0) vi += __ldg(&ref_im[ref_off + k]);
+            } else if (cheb_hit) {
+                vr += re_cheb;
+                if (imvhl != 0) {
+                    vi += (prec_mode == PHAGEN_PRECISION_DOUBLE)
+                        ? eval_hl_imag_d(rsp, eken, a_hl, sqr3)
+                        : eval_hl_imag_f32(rsp, eken, a_hl);
+                }
             } else {
                 vr += (prec_mode == PHAGEN_PRECISION_DOUBLE)
                     ? eval_hl_real_d(rsp, eken, nedhlp, a_hl)
@@ -1935,8 +2074,19 @@ __global__ void kernel_vxc_collect_count(
     const double* __restrict__ rs_vxc_env,
     const double* __restrict__ ref_re,
     const double* __restrict__ ref_im,
+    const double* __restrict__ eken_arr,
+    const double* __restrict__ cheb_c_all,
+    const unsigned char* __restrict__ cheb_ok_all,
+    const double* __restrict__ cheb_fc_all,
+    const unsigned char* __restrict__ cheb_fok_all,
+    double cheb_umin,
+    double cheb_umax,
+    double cheb_inv_h,
     int imvhl,
     double gamma_val,
+    int prec_mode,
+    double a_hl,
+    double sqr3,
     double2* __restrict__ ztmp_batch,
     int* __restrict__ bin_counts) {
     const int task = blockIdx.x;
@@ -1944,6 +2094,7 @@ __global__ void kernel_vxc_collect_count(
     const int e = task - sb * n_envs;
     const int s = env_sp[e];
     const int km = env_kmax_max[e];
+    const double eken = eken_arr[sb];
     const double* rad = sp_rad + static_cast<size_t>(s) * 441;
     const double* vc = vcoul_env + static_cast<size_t>(e) * 441;
     double2* dst = ztmp_batch + (static_cast<size_t>(sb) * n_envs + e) * 442;
@@ -1957,12 +2108,30 @@ __global__ void kernel_vxc_collect_count(
     const double* rsv = rs_vxc_env + static_cast<size_t>(e) * 441;
     const double* rs_ref = (ref_e >= 0) ? (rs_vxc_env + static_cast<size_t>(ref_e) * 441) : nullptr;
     const size_t ref_off = (ref_e >= 0) ? ((static_cast<size_t>(sb) * n_species + s) * 441) : 0;
+    const double* cheb_c = cheb_c_all ? (cheb_c_all + static_cast<size_t>(sb) * kVxcChebPanels * kVxcChebNodes) : nullptr;
+    const unsigned char* cheb_ok = cheb_ok_all ? (cheb_ok_all + static_cast<size_t>(sb) * kVxcChebPanels) : nullptr;
+    const double* cheb_fc = cheb_fc_all ? (cheb_fc_all + static_cast<size_t>(sb) * kVxcChebMaxRefine * kVxcChebSub * kVxcChebNodes) : nullptr;
+    const unsigned char* cheb_fok = cheb_fok_all ? (cheb_fok_all + static_cast<size_t>(sb) * kVxcChebMaxRefine * kVxcChebSub) : nullptr;
 
     for (int k = 1 + threadIdx.x; k <= km; k += blockDim.x) {
         const double rsp = __ldg(&rsv[k]);
-        if (k <= km_ref && fabs(rsp - __ldg(&rs_ref[k])) <= 1.0e-9 * __ldg(&rs_ref[k])) {
+        double re_cheb = 0.0;
+        const bool is_ref = (k <= km_ref && fabs(rsp - __ldg(&rs_ref[k])) <= 1.0e-9 * __ldg(&rs_ref[k]));
+        const bool is_cheb = !is_ref && ((prec_mode == PHAGEN_PRECISION_SINGLE)
+            ? eval_hl_cheb_f32(rsp, eken, a_hl, cheb_umin, cheb_umax, cheb_inv_h, cheb_c, cheb_ok, cheb_fc, cheb_fok, re_cheb)
+            : eval_hl_cheb_d(rsp, eken, a_hl, cheb_umin, cheb_umax, cheb_inv_h, cheb_c, cheb_ok, cheb_fc, cheb_fok, re_cheb));
+        if (is_ref) {
             const double vr = __ldg(&vc[k]) + __ldg(&ref_re[ref_off + k]);
             const double vi = gamma_val + ((imvhl != 0) ? __ldg(&ref_im[ref_off + k]) : 0.0);
+            const double rk = __ldg(&rad[k]);
+            dst[k] = make_double2(-vr * rk, -vi * rk);
+        } else if (is_cheb) {
+            const double vr = __ldg(&vc[k]) + re_cheb;
+            const double vi = gamma_val + ((imvhl != 0)
+                ? ((prec_mode == PHAGEN_PRECISION_SINGLE)
+                    ? eval_hl_imag_f32(rsp, eken, a_hl)
+                    : eval_hl_imag_d(rsp, eken, a_hl, sqr3))
+                : 0.0);
             const double rk = __ldg(&rad[k]);
             dst[k] = make_double2(-vr * rk, -vi * rk);
         } else {
@@ -1998,6 +2167,11 @@ __global__ void kernel_vxc_scatter(
     const int* __restrict__ env_kmax_max,
     const int* __restrict__ sp_ref_env,
     const double* __restrict__ rs_vxc_env,
+    const unsigned char* __restrict__ cheb_ok_all,
+    const unsigned char* __restrict__ cheb_fok_all,
+    double cheb_umin,
+    double cheb_umax,
+    double cheb_inv_h,
     int* __restrict__ bin_cursor,
     int* __restrict__ miss_tasks) {
     const int task = blockIdx.x;
@@ -2009,10 +2183,15 @@ __global__ void kernel_vxc_scatter(
     const int km_ref = (ref_e >= 0) ? env_kmax_max[ref_e] : 0;
     const double* rsv = rs_vxc_env + static_cast<size_t>(e) * 441;
     const double* rs_ref = (ref_e >= 0) ? (rs_vxc_env + static_cast<size_t>(ref_e) * 441) : nullptr;
+    const unsigned char* cheb_ok = cheb_ok_all ? (cheb_ok_all + static_cast<size_t>(sb) * kVxcChebPanels) : nullptr;
+    const unsigned char* cheb_fok = cheb_fok_all ? (cheb_fok_all + static_cast<size_t>(sb) * kVxcChebMaxRefine * kVxcChebSub) : nullptr;
 
     for (int k = 1 + threadIdx.x; k <= km; k += blockDim.x) {
         const double rsp = __ldg(&rsv[k]);
-        if (!(k <= km_ref && fabs(rsp - __ldg(&rs_ref[k])) <= 1.0e-9 * __ldg(&rs_ref[k]))) {
+        double t_unused = 0.0;
+        const bool is_ref = (k <= km_ref && fabs(rsp - __ldg(&rs_ref[k])) <= 1.0e-9 * __ldg(&rs_ref[k]));
+        const bool is_cheb = !is_ref && (vxc_cheb_lookup(rsp, cheb_umin, cheb_umax, cheb_inv_h, nullptr, cheb_ok, nullptr, cheb_fok, t_unused) != nullptr);
+        if (!is_ref && !is_cheb) {
             const int bin = sb * 256 + vxc_rs_bin(rsp);
             const int slot = atomicAdd(&bin_cursor[bin], 1);
             miss_tasks[slot] = task * 441 + k;
@@ -4153,6 +4332,11 @@ int phagen_gpu_vxc_llmesh_vrel_continuum(
                               (eff_prec == PHAGEN_PRECISION_MIXED && static_cast<size_t>(n_energies) * n_envs <= 16);
     const bool use_fp32_pipe = (eff_prec == PHAGEN_PRECISION_SINGLE);
     const bool fast_div = (eff_prec != PHAGEN_PRECISION_DOUBLE);
+    const bool use_vxc_cheb = (irho != 0) && (nedhlp == 0) && (phagen_vxc_cheb_should_use(n_envs) != 0);
+    const double cheb_umin = std::log(kVxcChebRsMin);
+    const double cheb_umax = std::log(kVxcChebRsMax);
+    const double cheb_h = (cheb_umax - cheb_umin) / static_cast<double>(kVxcChebPanels);
+    const double cheb_inv_h = 1.0 / cheb_h;
 
     // Compute interstitial ev_re and ek_complex on host
     std::vector<double> h_eken(n_energies), h_e_safe(n_energies);
@@ -4214,6 +4398,12 @@ int phagen_gpu_vxc_llmesh_vrel_continuum(
         if (irho != 0) {
             cur += align256(static_cast<size_t>(bne) * n_species * 441 * sizeof(double)) * 2; // ref_re, ref_im
         }
+        if (use_vxc_cheb) {
+            cur += align256(static_cast<size_t>(bne) * kVxcChebPanels * kVxcChebNodes * sizeof(double));
+            cur += align256(static_cast<size_t>(bne) * kVxcChebPanels * sizeof(unsigned char));
+            cur += align256(static_cast<size_t>(bne) * kVxcChebMaxRefine * kVxcChebSub * kVxcChebNodes * sizeof(double));
+            cur += align256(static_cast<size_t>(bne) * kVxcChebMaxRefine * kVxcChebSub * sizeof(unsigned char));
+        }
         if (!use_fp64_vxc && irho != 0) {
             const size_t max_pts = static_cast<size_t>(bne) * n_envs * 441;
             const size_t n_bins = static_cast<size_t>(bne) * 256;
@@ -4260,6 +4450,8 @@ int phagen_gpu_vxc_llmesh_vrel_continuum(
     double2 *d_out_p = nullptr, *d_out_a = nullptr;
     int *d_bin_counts = nullptr, *d_bin_offsets = nullptr, *d_bin_cursor = nullptr;
     int *d_fp64_count = nullptr, *d_miss_tasks = nullptr, *d_fp64_tasks = nullptr;
+    double *d_cheb_c = nullptr, *d_cheb_fc = nullptr;
+    unsigned char *d_cheb_ok = nullptr, *d_cheb_fok = nullptr;
 
     place_ptr(d_arena, cur, d_sp_rad, static_cast<size_t>(n_species) * 441 * sizeof(double));
     place_ptr(d_arena, cur, d_sp_ref_env, static_cast<size_t>(n_species) * sizeof(int));
@@ -4285,6 +4477,12 @@ int phagen_gpu_vxc_llmesh_vrel_continuum(
     if (irho != 0) {
         place_ptr(d_arena, cur, d_ref_re, static_cast<size_t>(batch_ne) * n_species * 441 * sizeof(double));
         place_ptr(d_arena, cur, d_ref_im, static_cast<size_t>(batch_ne) * n_species * 441 * sizeof(double));
+    }
+    if (use_vxc_cheb) {
+        place_ptr(d_arena, cur, d_cheb_c, static_cast<size_t>(batch_ne) * kVxcChebPanels * kVxcChebNodes * sizeof(double));
+        place_ptr(d_arena, cur, d_cheb_ok, static_cast<size_t>(batch_ne) * kVxcChebPanels * sizeof(unsigned char));
+        place_ptr(d_arena, cur, d_cheb_fc, static_cast<size_t>(batch_ne) * kVxcChebMaxRefine * kVxcChebSub * kVxcChebNodes * sizeof(double));
+        place_ptr(d_arena, cur, d_cheb_fok, static_cast<size_t>(batch_ne) * kVxcChebMaxRefine * kVxcChebSub * sizeof(unsigned char));
     }
     if (!use_fp64_vxc && irho != 0) {
         const size_t max_pts = static_cast<size_t>(batch_ne) * n_envs * 441;
@@ -4370,6 +4568,8 @@ int phagen_gpu_vxc_llmesh_vrel_continuum(
     }
 
     std::vector<double> h_ref_re, h_ref_im;
+    std::vector<double> h_cheb_c, h_cheb_fc;
+    std::vector<unsigned char> h_cheb_ok, h_cheb_fok;
 
     // 2. Energy-batched vxc -> vrel -> continuum
     for (int ie0 = 0; ie0 < n_energies; ie0 += batch_ne) {
@@ -4381,6 +4581,30 @@ int phagen_gpu_vxc_llmesh_vrel_continuum(
         }
 
         if (prof_gpu) { cudaStreamSynchronize(stream); tp0 = pnow(); }
+        if (use_vxc_cheb) {
+            const size_t c_elems = static_cast<size_t>(bne) * kVxcChebPanels * kVxcChebNodes;
+            const size_t ok_elems = static_cast<size_t>(bne) * kVxcChebPanels;
+            const size_t fc_elems = static_cast<size_t>(bne) * kVxcChebMaxRefine * kVxcChebSub * kVxcChebNodes;
+            const size_t fok_elems = static_cast<size_t>(bne) * kVxcChebMaxRefine * kVxcChebSub;
+            h_cheb_c.resize(c_elems);
+            h_cheb_ok.resize(ok_elems);
+            h_cheb_fc.resize(fc_elems);
+            h_cheb_fok.assign(fok_elems, 0);
+            for (int sb = 0; sb < bne; ++sb) {
+                phagen_build_hl_cheb_table(
+                    kVxcChebRsMin, kVxcChebRsMax, h_eken[ie0 + sb], a_hl,
+                    h_cheb_c.data() + static_cast<size_t>(sb) * kVxcChebPanels * kVxcChebNodes,
+                    h_cheb_ok.data() + static_cast<size_t>(sb) * kVxcChebPanels,
+                    h_cheb_fc.data() + static_cast<size_t>(sb) * kVxcChebMaxRefine * kVxcChebSub * kVxcChebNodes,
+                    h_cheb_fok.data() + static_cast<size_t>(sb) * kVxcChebMaxRefine * kVxcChebSub);
+            }
+            if (!check_cuda(cudaMemcpyAsync(d_cheb_c, h_cheb_c.data(), c_elems * sizeof(double), cudaMemcpyHostToDevice, stream), "cpy cheb_c") ||
+                !check_cuda(cudaMemcpyAsync(d_cheb_ok, h_cheb_ok.data(), ok_elems * sizeof(unsigned char), cudaMemcpyHostToDevice, stream), "cpy cheb_ok") ||
+                !check_cuda(cudaMemcpyAsync(d_cheb_fc, h_cheb_fc.data(), fc_elems * sizeof(double), cudaMemcpyHostToDevice, stream), "cpy cheb_fc") ||
+                !check_cuda(cudaMemcpyAsync(d_cheb_fok, h_cheb_fok.data(), fok_elems * sizeof(unsigned char), cudaMemcpyHostToDevice, stream), "cpy cheb_fok")) {
+                return -1;
+            }
+        }
         if (irho != 0) {
             if (!use_fp32_pipe && bne * n_species <= 4) {
                 // Avoid GPU 1:64 FP64 stall on ref_vxc (<= 1,764 points, < 1 ms in single-thread host C++)
@@ -4425,6 +4649,7 @@ int phagen_gpu_vxc_llmesh_vrel_continuum(
             kernel_vxc<<<bne * n_envs, 256, 0, stream>>>(
                 bne, n_envs, n_species, d_env_sp, d_env_z, d_env_km, d_sp_ref_env,
                 d_sp_rad, d_vcoul, d_rsv, d_ref_re, d_ref_im, d_eken,
+                d_cheb_c, d_cheb_ok, d_cheb_fc, d_cheb_fok, cheb_umin, cheb_umax, cheb_inv_h,
                 irho, imvhl, nedhlp, gamma_val, direct_prec, a_hl, sqr3, d_ztmp);
             if (!check_cuda(cudaGetLastError(), "kernel_vxc")) return -1;
         } else {
@@ -4434,7 +4659,9 @@ int phagen_gpu_vxc_llmesh_vrel_continuum(
             }
             kernel_vxc_collect_count<<<bne * n_envs, 256, 0, stream>>>(
                 bne, n_envs, n_species, d_env_sp, d_env_z, d_env_km, d_sp_ref_env,
-                d_sp_rad, d_vcoul, d_rsv, d_ref_re, d_ref_im, imvhl, gamma_val,
+                d_sp_rad, d_vcoul, d_rsv, d_ref_re, d_ref_im, d_eken,
+                d_cheb_c, d_cheb_ok, d_cheb_fc, d_cheb_fok, cheb_umin, cheb_umax, cheb_inv_h,
+                imvhl, gamma_val, eff_prec, a_hl, sqr3,
                 d_ztmp, d_bin_counts);
             if (!check_cuda(cudaGetLastError(), "kernel_vxc_collect_count")) return -1;
 
@@ -4450,7 +4677,7 @@ int phagen_gpu_vxc_llmesh_vrel_continuum(
             if (h_total_misses > 0) {
                 kernel_vxc_scatter<<<bne * n_envs, 256, 0, stream>>>(
                     bne, n_envs, n_species, d_env_sp, d_env_km, d_sp_ref_env,
-                    d_rsv, d_bin_cursor, d_miss_tasks);
+                    d_rsv, d_cheb_ok, d_cheb_fok, cheb_umin, cheb_umax, cheb_inv_h, d_bin_cursor, d_miss_tasks);
                 if (!check_cuda(cudaGetLastError(), "kernel_vxc_scatter")) return -1;
 
                 const int eval_blk = (h_total_misses + 63) / 64;

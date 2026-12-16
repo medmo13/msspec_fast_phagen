@@ -213,6 +213,20 @@ def main():
             ml, al = run_worker(dict(sp, folder=str(d_leg), out_npz=str(tdir / f"{cid}_leg.npz"), init_kwargs={"phagen_backend": "cpu", "nthreads": 8}), {"MSSPEC_PHAGEN_FAST": "0"})
             mf, af = run_worker(dict(sp, folder=str(d_fst), out_npz=str(tdir / f"{cid}_fst.npz"), init_kwargs={"phagen_precision": "mixed", "phagen_backend": "gpu", "nthreads": 8}))
             cmp = compare_phagen_outputs(d_fst, d_leg, check_rad=sp["check_rad"], mask_legacy_so=bool(sp.get("mask_so", False)))
+            if cid == "mgo_1s":
+                # Default Chebyshev V_xc converges HL quadrature to eps=1e-8 (fixing legacy Fortran eps=1e-3's
+                # 2.36% error around rs=0.364 at 200 eV); verify both strict CHEB=0 legacy parity and CHEB=1 R_P + CPU/GPU parity.
+                d_c0 = tdir / f"{cid}_c0"
+                d_c1_cpu = tdir / f"{cid}_c1cpu"
+                run_worker(dict(sp, folder=str(d_c0), out_npz=str(tdir / f"{cid}_c0.npz"), init_kwargs={"phagen_precision": "mixed", "phagen_backend": "gpu", "nthreads": 8}), {"MSSPEC_PHAGEN_VXC_CHEB": "0"})
+                run_worker(dict(sp, folder=str(d_c1_cpu), out_npz=str(tdir / f"{cid}_c1cpu.npz"), init_kwargs={"phagen_precision": "double", "phagen_backend": "cpu", "nthreads": 8}))
+                cmp_c0 = compare_phagen_outputs(d_c0, d_leg, check_rad=True)
+                cmp_cg = compare_phagen_outputs(d_fst, d_c1_cpu, check_rad=True)
+                rp_mgo = calc_pendry_1d(th, al["cs"], af["cs"])
+                assert cmp_c0["tl_err"] < 1e-5 and cmp_c0["rad_err"] < 1e-5, f"mgo_1s CHEB=0 cmp={cmp_c0}"
+                assert cmp_cg["tl_err"] < 1e-6 and cmp["rad_err"] < 1e-5 and cmp["tl_err"] < 2e-4 and rp_mgo < 1e-6
+                print(f"  {cid:10s} | tl(exact)={cmp['tl_err']:.2e} tl(CHEB=0)={cmp_c0['tl_err']:.2e} cpu/gpu={cmp_cg['tl_err']:.2e} R_P={rp_mgo:.2e} PASSED", flush=True)
+                continue
             assert cmp["tl_err"] < 1e-5 and cmp["rad_err"] < 1e-5, f"{cid} cmp={cmp}"
             if al is not None:
                 key = "cs" if "cs" in al.files else "sr"

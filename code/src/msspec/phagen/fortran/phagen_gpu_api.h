@@ -248,6 +248,21 @@ void phagen_get_last_stats(
     int *out_cont_cpu_units);
 size_t phagen_get_last_vram_bytes(void);
 
+/* Builds self-certifying 64-panel degree-7 Chebyshev table (with 1-level 8x refinement on up to
+ * 4 uncertified plasmon panels) for dimensionless HL self-energy. Exported by phagen_fast.cpp. */
+void phagen_build_hl_cheb_table(
+    double rs_min,
+    double rs_max,
+    double eken,
+    double a_hl,
+    double *out_coeffs,         /* [64 * 8] */
+    unsigned char *out_panel_ok,/* [64]: 0=miss, 1=coarse ok, >=2=fine slot (status-2) */
+    double *out_fine_coeffs,    /* [4 * 8 * 8] */
+    unsigned char *out_fine_ok  /* [4 * 8] */
+);
+int phagen_vxc_cheb_enabled(void);
+int phagen_vxc_cheb_should_use(int local_n_envs);
+
 #ifdef __cplusplus
 }
 #endif
