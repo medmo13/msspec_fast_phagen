@@ -1019,14 +1019,30 @@ struct Vec3 {
 struct SpatialGrid {
     double cell_size = 6.0;
     double inv_cell = 1.0 / 6.0;
-    struct Cell {
+    struct MultipoleNode {
+        double minx = 0, maxx = 0, miny = 0, maxy = 0, minz = 0, maxz = 0;
+        double q_sum = 0.0, q_abs = 0.0;
+        double cx = 0.0, cy = 0.0, cz = 0.0;
+        double rho = 0.0;
+        double px = 0.0, py = 0.0, pz = 0.0;
+        double mxx = 0.0, mxy = 0.0, mxz = 0.0, myy = 0.0, myz = 0.0, mzz = 0.0;
+        double tr_m = 0.0;
+        bool has_nonzero_crv = false;
+    };
+    struct Cell : MultipoleNode {
         int ix = 0, iy = 0, iz = 0;
         int start = 0, end = 0;
-        double minx = 0, maxx = 0, miny = 0, maxy = 0, minz = 0, maxz = 0;
+    };
+    struct MacroCell : MultipoleNode {
+        std::vector<int> child_cells;
     };
     std::vector<Cell> cells;
-    std::vector<double> gx, gy, gz;
+    std::vector<MacroCell> macro_cells;
+    std::vector<double> gx, gy, gz, gcrv;
     std::vector<int> gsp, gorig;
+    double cl_minx = 0.0, cl_maxx = 0.0;
+    double cl_miny = 0.0, cl_maxy = 0.0;
+    double cl_minz = 0.0, cl_maxz = 0.0;
     bool use_dense = false;
     int min_ix = 0, min_iy = 0, min_iz = 0;
     int dim_x = 0, dim_y = 0, dim_z = 0;
@@ -1183,6 +1199,293 @@ struct SpatialGrid {
             }
         } else {
             for (const Cell &c : cells) scan_cell(c);
+        }
+    }
+
+    static inline double aabb_min_dist_sq(double cx0, double cy0, double cz0,
+                                          double minx, double maxx,
+                                          double miny, double maxy,
+                                          double minz, double maxz) {
+        double qx = (cx0 < minx) ? (minx - cx0) : (cx0 > maxx ? (cx0 - maxx) : 0.0);
+        double qy = (cy0 < miny) ? (miny - cy0) : (cy0 > maxy ? (cy0 - maxy) : 0.0);
+        double qz = (cz0 < minz) ? (minz - cz0) : (cz0 > maxz ? (cz0 - maxz) : 0.0);
+        return qx * qx + qy * qy + qz * qz;
+    }
+
+    static inline double aabb_max_dist_sq(double cx0, double cy0, double cz0,
+                                          double minx, double maxx,
+                                          double miny, double maxy,
+                                          double minz, double maxz) {
+        double mx = std::max(cx0 - minx, maxx - cx0);
+        double my = std::max(cy0 - miny, maxy - cy0);
+        double mz = std::max(cz0 - minz, maxz - cz0);
+        return mx * mx + my * my + mz * mz;
+    }
+
+    static inline bool eval_multipole_zone2(const MultipoleNode &n,
+                                            double px0, double py0, double pz0,
+                                            double &tail_acc) {
+        if (!n.has_nonzero_crv) return true;
+        const double Rx = px0 - n.cx;
+        const double Ry = py0 - n.cy;
+        const double Rz = pz0 - n.cz;
+        const double R2 = Rx * Rx + Ry * Ry + Rz * Rz;
+        const double R = std::sqrt(R2);
+        if (n.rho >= 0.35 * R) return false;
+        const double ratio = n.rho / R;
+        const double err_bound = n.q_abs * (ratio * ratio * ratio) / (R * (1.0 - ratio));
+        if (err_bound > 1.0e-8) return false;
+        const double invR = 1.0 / R;
+        const double invR2 = invR * invR;
+        const double invR3 = invR2 * invR;
+        const double invR5 = invR3 * invR2;
+        const double rMr = Rx * (n.mxx * Rx + 2.0 * n.mxy * Ry + 2.0 * n.mxz * Rz)
+                         + Ry * (n.myy * Ry + 2.0 * n.myz * Rz)
+                         + Rz * (n.mzz * Rz);
+        const double rP = Rx * n.px + Ry * n.py + Rz * n.pz;
+        tail_acc += n.q_sum * invR + rP * invR3 + 0.5 * (3.0 * rMr - n.tr_m * R2) * invR5;
+        return true;
+    }
+
+    inline double accum_cell_z2_exact(const Cell &c, double cx0, double cy0, double cz0) const {
+        double loc_acc = 0.0;
+        int idx = c.start;
+        const int end = c.end;
+#if defined(__AVX2__) && defined(__FMA__)
+        const __m256d vcx = _mm256_set1_pd(cx0);
+        const __m256d vcy = _mm256_set1_pd(cy0);
+        const __m256d vcz = _mm256_set1_pd(cz0);
+        __m256d vacc = _mm256_setzero_pd();
+        for (; idx + 4 <= end; idx += 4) {
+            __m256d rx = _mm256_sub_pd(_mm256_loadu_pd(gx.data() + idx), vcx);
+            __m256d ry = _mm256_sub_pd(_mm256_loadu_pd(gy.data() + idx), vcy);
+            __m256d rz = _mm256_sub_pd(_mm256_loadu_pd(gz.data() + idx), vcz);
+            __m256d d2 = _mm256_fmadd_pd(rz, rz, _mm256_fmadd_pd(ry, ry, _mm256_mul_pd(rx, rx)));
+            __m256d d = _mm256_sqrt_pd(d2);
+            __m256d q = _mm256_loadu_pd(gcrv.data() + idx);
+            vacc = _mm256_add_pd(vacc, _mm256_div_pd(q, d));
+        }
+        alignas(32) double tmp[4];
+        _mm256_store_pd(tmp, vacc);
+        loc_acc = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+#endif
+        for (; idx < end; ++idx) {
+            const double rx = gx[idx] - cx0;
+            const double ry = gy[idx] - cy0;
+            const double rz = gz[idx] - cz0;
+            loc_acc += gcrv[idx] / std::sqrt(rx * rx + ry * ry + rz * rz);
+        }
+        return loc_acc;
+    }
+
+    template <typename AtomIdxRange>
+    void compute_multipole_moments(MultipoleNode &n, const AtomIdxRange &cell_ids,
+                                   const std::vector<double> &sp_crv) const {
+        n.q_sum = 0.0;
+        n.q_abs = 0.0;
+        n.cx = n.cy = n.cz = 0.0;
+        n.rho = 0.0;
+        n.px = n.py = n.pz = 0.0;
+        n.mxx = n.mxy = n.mxz = n.myy = n.myz = n.mzz = 0.0;
+        n.tr_m = 0.0;
+        n.has_nonzero_crv = false;
+        double qx_sum = 0.0, qy_sum = 0.0, qz_sum = 0.0;
+        double gx_sum = 0.0, gy_sum = 0.0, gz_sum = 0.0;
+        int count = 0;
+        for (int cid : cell_ids) {
+            const Cell &fc = cells[cid];
+            for (int idx = fc.start; idx < fc.end; ++idx) {
+                const double q = sp_crv[gsp[idx]];
+                if (std::abs(q) > 1.0e-12) n.has_nonzero_crv = true;
+                n.q_sum += q;
+                n.q_abs += std::abs(q);
+                qx_sum += q * gx[idx];
+                qy_sum += q * gy[idx];
+                qz_sum += q * gz[idx];
+                gx_sum += gx[idx];
+                gy_sum += gy[idx];
+                gz_sum += gz[idx];
+                ++count;
+            }
+        }
+        if (count == 0 || !n.has_nonzero_crv) return;
+        if (std::abs(n.q_sum) > 1.0e-12) {
+            const double inv_q = 1.0 / n.q_sum;
+            n.cx = qx_sum * inv_q;
+            n.cy = qy_sum * inv_q;
+            n.cz = qz_sum * inv_q;
+        } else {
+            const double inv_cnt = 1.0 / static_cast<double>(count);
+            n.cx = gx_sum * inv_cnt;
+            n.cy = gy_sum * inv_cnt;
+            n.cz = gz_sum * inv_cnt;
+        }
+        double max_d2 = 0.0;
+        for (int cid : cell_ids) {
+            const Cell &fc = cells[cid];
+            for (int idx = fc.start; idx < fc.end; ++idx) {
+                const double q = sp_crv[gsp[idx]];
+                const double dx = gx[idx] - n.cx;
+                const double dy = gy[idx] - n.cy;
+                const double dz = gz[idx] - n.cz;
+                const double d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 > max_d2) max_d2 = d2;
+                n.px += q * dx;
+                n.py += q * dy;
+                n.pz += q * dz;
+                n.mxx += q * dx * dx;
+                n.mxy += q * dx * dy;
+                n.mxz += q * dx * dz;
+                n.myy += q * dy * dy;
+                n.myz += q * dy * dz;
+                n.mzz += q * dz * dz;
+            }
+        }
+        n.rho = std::sqrt(max_d2);
+        n.tr_m = n.mxx + n.myy + n.mzz;
+    }
+
+    void tag_cell_crv(const std::vector<double> &sp_crv) {
+        macro_cells.clear();
+        gcrv.resize(gx.size());
+        for (size_t idx = 0; idx < gsp.size(); ++idx) {
+            gcrv[idx] = sp_crv[gsp[idx]];
+        }
+        if (cells.empty()) {
+            cl_minx = cl_maxx = cl_miny = cl_maxy = cl_minz = cl_maxz = 0.0;
+            return;
+        }
+        cl_minx = cl_miny = cl_minz = std::numeric_limits<double>::max();
+        cl_maxx = cl_maxy = cl_maxz = -std::numeric_limits<double>::max();
+        std::unordered_map<uint64_t, int> mc_map;
+        mc_map.reserve(cells.size() / 4 + 16);
+        int single_id[1];
+        for (int cid = 0; cid < static_cast<int>(cells.size()); ++cid) {
+            Cell &c = cells[cid];
+            cl_minx = std::min(cl_minx, c.minx);
+            cl_maxx = std::max(cl_maxx, c.maxx);
+            cl_miny = std::min(cl_miny, c.miny);
+            cl_maxy = std::max(cl_maxy, c.maxy);
+            cl_minz = std::min(cl_minz, c.minz);
+            cl_maxz = std::max(cl_maxz, c.maxz);
+            single_id[0] = cid;
+            compute_multipole_moments(c, single_id, sp_crv);
+            const uint64_t mkey = pack_key(c.ix >> 1, c.iy >> 1, c.iz >> 1);
+            auto [it, inserted] = mc_map.emplace(mkey, static_cast<int>(macro_cells.size()));
+            if (inserted) {
+                MacroCell mc;
+                mc.minx = c.minx; mc.maxx = c.maxx;
+                mc.miny = c.miny; mc.maxy = c.maxy;
+                mc.minz = c.minz; mc.maxz = c.maxz;
+                mc.child_cells.push_back(cid);
+                macro_cells.push_back(std::move(mc));
+            } else {
+                MacroCell &mc = macro_cells[it->second];
+                mc.minx = std::min(mc.minx, c.minx);
+                mc.maxx = std::max(mc.maxx, c.maxx);
+                mc.miny = std::min(mc.miny, c.miny);
+                mc.maxy = std::max(mc.maxy, c.maxy);
+                mc.minz = std::min(mc.minz, c.minz);
+                mc.maxz = std::max(mc.maxz, c.maxz);
+                mc.child_cells.push_back(cid);
+            }
+        }
+        for (MacroCell &mc : macro_cells) {
+            compute_multipole_moments(mc, mc.child_cells, sp_crv);
+        }
+    }
+
+    void accum_zone2_multipole(Vec3 center, double radius,
+                               double max_z1_lim, double &tail_acc) const {
+        const double r2 = radius * radius;
+        const double cx0 = center.x, cy0 = center.y, cz0 = center.z;
+        const double z1_lim_pad = max_z1_lim + 1.0e-9;
+        const double z1_lim2 = z1_lim_pad * z1_lim_pad;
+
+        auto eval_cell_direct_z2 = [&](const Cell &c) {
+            for (int idx = c.start; idx < c.end; ++idx) {
+                const double q = gcrv[idx];
+                if (q == 0.0) continue;
+                const double rx = gx[idx] - cx0;
+                const double ry = gy[idx] - cy0;
+                const double rz = gz[idx] - cz0;
+                const double d2 = rx * rx + ry * ry + rz * rz;
+                if (d2 > z1_lim2 && d2 <= r2) {
+                    tail_acc += q / std::sqrt(d2);
+                }
+            }
+        };
+
+        for (const MacroCell &mc : macro_cells) {
+            if (!mc.has_nonzero_crv) continue;
+            const double d2_min = aabb_min_dist_sq(cx0, cy0, cz0, mc.minx, mc.maxx, mc.miny, mc.maxy, mc.minz, mc.maxz);
+            if (d2_min > r2) continue;
+            const double d2_max = aabb_max_dist_sq(cx0, cy0, cz0, mc.minx, mc.maxx, mc.miny, mc.maxy, mc.minz, mc.maxz);
+            if (d2_max <= z1_lim2) continue;
+            if (d2_min > z1_lim2 && d2_max <= r2) {
+                if (eval_multipole_zone2(mc, cx0, cy0, cz0, tail_acc)) continue;
+            }
+            for (int cid : mc.child_cells) {
+                const Cell &c = cells[cid];
+                if (!c.has_nonzero_crv) continue;
+                const double cd2_min = aabb_min_dist_sq(cx0, cy0, cz0, c.minx, c.maxx, c.miny, c.maxy, c.minz, c.maxz);
+                if (cd2_min > r2) continue;
+                const double cd2_max = aabb_max_dist_sq(cx0, cy0, cz0, c.minx, c.maxx, c.miny, c.maxy, c.minz, c.maxz);
+                if (cd2_max <= z1_lim2) continue;
+                if (cd2_min > z1_lim2 && cd2_max <= r2) {
+                    if (eval_multipole_zone2(c, cx0, cy0, cz0, tail_acc)) continue;
+                    tail_acc += accum_cell_z2_exact(c, cx0, cy0, cz0);
+                    continue;
+                }
+                eval_cell_direct_z2(c);
+            }
+        }
+    }
+
+    template <typename Fn>
+    void query_csr_zones(Vec3 center, double radius,
+                         double max_z1_lim, double min_z2_hi,
+                         double &tail_acc, Fn &&cb) const {
+        const double r2 = radius * radius;
+        const double cx0 = center.x, cy0 = center.y, cz0 = center.z;
+        const bool can_skip_z2 = (max_z1_lim < min_z2_hi);
+        const double z1_lim_pad = max_z1_lim + 1.0e-9;
+        const double z1_lim2 = z1_lim_pad * z1_lim_pad;
+        const double z2_hi_pad = std::max(0.0, min_z2_hi - 1.0e-9);
+        const double z2_hi2 = std::min(r2, z2_hi_pad * z2_hi_pad);
+
+        auto scan_fine_cell = [&](const Cell &c) {
+            const double d2_min = aabb_min_dist_sq(cx0, cy0, cz0, c.minx, c.maxx, c.miny, c.maxy, c.minz, c.maxz);
+            if (d2_min > r2) return;
+            if (can_skip_z2 && d2_min > z1_lim2) {
+                const double d2_max = aabb_max_dist_sq(cx0, cy0, cz0, c.minx, c.maxx, c.miny, c.maxy, c.minz, c.maxz);
+                if (d2_max < z2_hi2) {
+                    if (eval_multipole_zone2(c, cx0, cy0, cz0, tail_acc)) return;
+                    tail_acc += accum_cell_z2_exact(c, cx0, cy0, cz0);
+                    return;
+                }
+            }
+            for (int idx = c.start; idx < c.end; ++idx) {
+                const double rx = gx[idx] - cx0;
+                const double ry = gy[idx] - cy0;
+                const double rz = gz[idx] - cz0;
+                const double d2 = rx * rx + ry * ry + rz * rz;
+                if (d2 <= r2) cb(gorig[idx], gsp[idx], d2);
+            }
+        };
+
+        for (const MacroCell &mc : macro_cells) {
+            const double d2_min = aabb_min_dist_sq(cx0, cy0, cz0, mc.minx, mc.maxx, mc.miny, mc.maxy, mc.minz, mc.maxz);
+            if (d2_min > r2) continue;
+            if (can_skip_z2 && d2_min > z1_lim2) {
+                const double d2_max = aabb_max_dist_sq(cx0, cy0, cz0, mc.minx, mc.maxx, mc.miny, mc.maxy, mc.minz, mc.maxz);
+                if (d2_max < z2_hi2) {
+                    if (eval_multipole_zone2(mc, cx0, cy0, cz0, tail_acc)) continue;
+                }
+            }
+            for (int cid : mc.child_cells) {
+                scan_fine_cell(cells[cid]);
+            }
         }
     }
 
@@ -1913,6 +2216,10 @@ extern "C" int phagen_vxc_cheb_should_use(int local_n_envs) {
 
 extern "C" int phagen_molpot_cheb_enabled(void) {
     return env_is_false("MSSPEC_PHAGEN_MOLPOT_CHEB") ? 0 : 1;
+}
+
+extern "C" int phagen_csr_prune_enabled(void) {
+    return env_is_false("MSSPEC_PHAGEN_CSR_PRUNE") ? 0 : 1;
 }
 
 constexpr int MOLPOT_CHEB_M = 12;
@@ -3819,6 +4126,21 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
     };
     std::vector<PerEnvCSR> tmp_csr(n_envs);
 
+    const int nat_tot = static_cast<int>(pos_mol.size());
+    const bool csr_prune = phagen_csr_prune_enabled() != 0;
+    const bool skip_sort = csr_prune && (n_envs >= 256) && (n_envs * 2 >= nat_tot);
+    double max_z1_cut = 0.0;
+    double min_rad437 = (n_species > 0) ? species[0].rad[437] : 0.0;
+    std::vector<double> sp_crv(n_species, 0.0);
+    for (int s = 0; s < n_species; ++s) {
+        sp_crv[s] = species[s].c_rv;
+        if (species[s].r_z1_cut > max_z1_cut) max_z1_cut = species[s].r_z1_cut;
+        if (species[s].rad[437] < min_rad437) min_rad437 = species[s].rad[437];
+    }
+    if (csr_prune) {
+        grid.tag_cell_crv(sp_crv);
+    }
+
     #pragma omp parallel
     {
         struct RawNbr {
@@ -3831,7 +4153,7 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
             }
         };
         std::vector<RawNbr> raw;
-        raw.reserve(1024);
+        if (!skip_sort) raw.reserve(1024);
         #pragma omp for schedule(dynamic, 4)
         for (int e = 0; e < n_envs; ++e) {
             int a = env_rep[e];
@@ -3840,21 +4162,125 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
             if (pot_rcut > 0.0) r_lim = std::min(r_lim, pot_rcut);
 
             auto &out = tmp_csr[e];
-            raw.clear();
-            grid.query_sphere_d2(pos_mol[a], r_lim, [&](int j, int sp_b, double d2) {
-                if (j == a) return;
-                const auto &spb = species[sp_b];
-                double z1_lim = spb.r_z1_cut + r_max_a;
-                double z2_hi = spb.rad[437] - r_max_a;
-                // Accumulate Zone 2 constant-slope tail directly without push/sort
-                if (d2 > z1_lim * z1_lim && d2 < z2_hi * z2_hi) {
-                    if (spb.c_rv != 0.0) out.tail_slope += spb.c_rv / std::sqrt(d2);
-                    return;
+            if (!csr_prune) {
+                raw.clear();
+                grid.query_sphere_d2(pos_mol[a], r_lim, [&](int j, int sp_b, double d2) {
+                    if (j == a) return;
+                    const auto &spb = species[sp_b];
+                    double z1_lim = spb.r_z1_cut + r_max_a;
+                    double z2_hi = spb.rad[437] - r_max_a;
+                    if (d2 > z1_lim * z1_lim && d2 < z2_hi * z2_hi) {
+                        if (spb.c_rv != 0.0) out.tail_slope += spb.c_rv / std::sqrt(d2);
+                        return;
+                    }
+                    double d = std::sqrt(d2);
+                    raw.push_back({sp_b, quant_dist(d, 1e5), d});
+                });
+                std::sort(raw.begin(), raw.end());
+            } else {
+                const double max_z1_lim = max_z1_cut + r_max_a;
+                const double min_z2_hi = min_rad437 - r_max_a;
+                const double d2_max_cl = SpatialGrid::aabb_max_dist_sq(
+                    pos_mol[a].x, pos_mol[a].y, pos_mol[a].z,
+                    grid.cl_minx, grid.cl_maxx, grid.cl_miny, grid.cl_maxy, grid.cl_minz, grid.cl_maxz);
+                const double min_z2_pad = std::max(0.0, min_z2_hi - 1.0e-9);
+                const bool zone3_empty = (min_z2_hi > 0.0) && (d2_max_cl < min_z2_pad * min_z2_pad);
+
+                if (skip_sort) {
+                    out.z1_sp.reserve(512);
+                    out.z1_dist.reserve(512);
+                    out.z1_mult.reserve(512);
+                    if (!zone3_empty) {
+                        out.z3_sp.reserve(512);
+                        out.z3_dist.reserve(512);
+                        out.z3_mult.reserve(512);
+                    }
+                    if (zone3_empty) {
+                        const double r_q = std::min(r_lim, max_z1_lim);
+                        grid.query_sphere_d2(pos_mol[a], r_q, [&](int j, int sp_b, double d2) {
+                            if (j == a) return;
+                            const auto &spb = species[sp_b];
+                            double z1_lim = spb.r_z1_cut + r_max_a;
+                            if (d2 <= z1_lim * z1_lim) {
+                                out.z1_sp.push_back(sp_b);
+                                out.z1_dist.push_back(std::sqrt(d2));
+                                out.z1_mult.push_back(1);
+                            }
+                        });
+                        if (r_lim > max_z1_lim) {
+                            grid.accum_zone2_multipole(pos_mol[a], r_lim, max_z1_lim, out.tail_slope);
+                        }
+                        if (n_species > 1) {
+                            // Also cover any species with z1_lim < max_z1_lim inside (z1_lim, max_z1_lim]
+                            grid.query_sphere_d2(pos_mol[a], std::min(r_lim, max_z1_lim), [&](int j, int sp_b, double d2) {
+                                if (j == a) return;
+                                const auto &spb = species[sp_b];
+                                double z1_lim = spb.r_z1_cut + r_max_a;
+                                if (d2 > z1_lim * z1_lim && spb.c_rv != 0.0) {
+                                    out.tail_slope += spb.c_rv / std::sqrt(d2);
+                                }
+                            });
+                        }
+                    } else {
+                        grid.query_csr_zones(pos_mol[a], r_lim, max_z1_lim, min_z2_hi, out.tail_slope,
+                                             [&](int j, int sp_b, double d2) {
+                            if (j == a) return;
+                            const auto &spb = species[sp_b];
+                            double z1_lim = spb.r_z1_cut + r_max_a;
+                            double z2_hi = spb.rad[437] - r_max_a;
+                            if (d2 <= z1_lim * z1_lim) {
+                                out.z1_sp.push_back(sp_b);
+                                out.z1_dist.push_back(std::sqrt(d2));
+                                out.z1_mult.push_back(1);
+                            } else if (d2 < z2_hi * z2_hi) {
+                                if (spb.c_rv != 0.0) out.tail_slope += spb.c_rv / std::sqrt(d2);
+                            } else {
+                                double z3_hi = spb.rad[439] + r_max_a;
+                                if (d2 <= z3_hi * z3_hi) {
+                                    out.z3_sp.push_back(sp_b);
+                                    out.z3_dist.push_back(std::sqrt(d2));
+                                    out.z3_mult.push_back(1);
+                                }
+                            }
+                        });
+                    }
+                    continue;
                 }
-                double d = std::sqrt(d2);
-                raw.push_back({sp_b, quant_dist(d, 1e5), d});
-            });
-            std::sort(raw.begin(), raw.end());
+
+                raw.clear();
+                if (zone3_empty) {
+                    const double r_q = std::min(r_lim, max_z1_lim);
+                    grid.query_sphere_d2(pos_mol[a], r_q, [&](int j, int sp_b, double d2) {
+                        if (j == a) return;
+                        const auto &spb = species[sp_b];
+                        double z1_lim = spb.r_z1_cut + r_max_a;
+                        if (d2 <= z1_lim * z1_lim) {
+                            double d = std::sqrt(d2);
+                            raw.push_back({sp_b, quant_dist(d, 1e5), d});
+                        } else if (spb.c_rv != 0.0) {
+                            out.tail_slope += spb.c_rv / std::sqrt(d2);
+                        }
+                    });
+                    if (r_lim > max_z1_lim) {
+                        grid.accum_zone2_multipole(pos_mol[a], r_lim, max_z1_lim, out.tail_slope);
+                    }
+                } else {
+                    grid.query_csr_zones(pos_mol[a], r_lim, max_z1_lim, min_z2_hi, out.tail_slope,
+                                         [&](int j, int sp_b, double d2) {
+                        if (j == a) return;
+                        const auto &spb = species[sp_b];
+                        double z1_lim = spb.r_z1_cut + r_max_a;
+                        double z2_hi = spb.rad[437] - r_max_a;
+                        if (d2 > z1_lim * z1_lim && d2 < z2_hi * z2_hi) {
+                            if (spb.c_rv != 0.0) out.tail_slope += spb.c_rv / std::sqrt(d2);
+                            return;
+                        }
+                        double d = std::sqrt(d2);
+                        raw.push_back({sp_b, quant_dist(d, 1e5), d});
+                    });
+                }
+                std::sort(raw.begin(), raw.end());
+            }
 
             size_t i = 0;
             while (i < raw.size()) {
@@ -3896,6 +4322,7 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
     std::vector<int> nbr_sp(nnbr_total);
     std::vector<double> nbr_dist(nnbr_total);
     std::vector<int> nbr_mult(nnbr_total);
+    #pragma omp parallel for schedule(static) if (n_envs >= 256)
     for (int e = 0; e < n_envs; ++e) {
         int off = env_nbr_off[e];
         int n1 = static_cast<int>(tmp_csr[e].z1_sp.size());
