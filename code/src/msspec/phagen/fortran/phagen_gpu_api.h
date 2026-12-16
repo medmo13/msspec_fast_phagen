@@ -263,6 +263,22 @@ void phagen_build_hl_cheb_table(
 int phagen_vxc_cheb_enabled(void);
 int phagen_vxc_cheb_should_use(int local_n_envs);
 int phagen_molpot_cheb_enabled(void);
+int phagen_vxc_compact_enabled(void);
+void phagen_host_eval_vxc_misses(
+    int n_tasks,
+    int n_envs,
+    const int *tasks,
+    const int *env_sp,
+    const double *sp_rad,
+    const double *vcoul_env,
+    const double *rs_vxc_env,
+    const double *eken_arr,
+    int imvhl,
+    int nedhlp,
+    double gamma_val,
+    double a_hl,
+    double sqr3,
+    double *out_re_im);
 
 #ifdef __cplusplus
 }

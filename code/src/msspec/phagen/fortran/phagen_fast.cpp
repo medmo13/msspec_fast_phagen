@@ -2222,6 +2222,10 @@ extern "C" int phagen_csr_prune_enabled(void) {
     return env_is_false("MSSPEC_PHAGEN_CSR_PRUNE") ? 0 : 1;
 }
 
+extern "C" int phagen_vxc_compact_enabled(void) {
+    return env_is_false("MSSPEC_PHAGEN_VXC_COMPACT") ? 0 : 1;
+}
+
 constexpr int MOLPOT_CHEB_M = 12;
 constexpr double MOLPOT_CHEB_TAU_CERT = 2.0e-5;
 
@@ -2346,6 +2350,41 @@ extern "C" void phagen_build_hl_cheb_table(
                 out_fine_ok[idx] = fit_panel(u_sub, h_sub, out_fine_coeffs + idx * VXC_CHEB_NODES);
             }
         }
+    }
+}
+
+extern "C" void phagen_host_eval_vxc_misses(
+    int n_tasks,
+    int n_envs,
+    const int *tasks,
+    const int *env_sp,
+    const double *sp_rad,
+    const double *vcoul_env,
+    const double *rs_vxc_env,
+    const double *eken_arr,
+    int imvhl,
+    int nedhlp,
+    double gamma_val,
+    double /*a_hl*/,
+    double /*sqr3*/,
+    double *out_re_im) {
+    #pragma omp parallel for schedule(dynamic, 32) if (n_tasks >= 128)
+    for (int idx = 0; idx < n_tasks; ++idx) {
+        const int packed = tasks[idx];
+        const int task = packed / 441;
+        const int k = packed - task * 441;
+        const int sb = task / n_envs;
+        const int e = task - sb * n_envs;
+        const int s = env_sp[e];
+        const double rsp = rs_vxc_env[static_cast<size_t>(e) * 441 + k];
+        const double eken = eken_arr[sb];
+        double re_xc = 0.0;
+        eval_hl_real(rsp, eken, nedhlp, re_xc);
+        const double vr = vcoul_env[static_cast<size_t>(e) * 441 + k] + re_xc;
+        const double vi = gamma_val + ((imvhl != 0) ? eval_hl_imag(rsp, eken) : 0.0);
+        const double rk = sp_rad[static_cast<size_t>(s) * 441 + k];
+        out_re_im[2 * static_cast<size_t>(idx)] = -vr * rk;
+        out_re_im[2 * static_cast<size_t>(idx) + 1] = -vi * rk;
     }
 }
 

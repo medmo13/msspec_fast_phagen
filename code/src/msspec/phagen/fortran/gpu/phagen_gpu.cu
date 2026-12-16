@@ -2569,6 +2569,19 @@ __global__ void kernel_vxc_eval_fp64(
     ztmp_batch[static_cast<size_t>(task) * 442 + k] = make_double2(-vr * rk, -vi * rk);
 }
 
+__global__ void kernel_vxc_scatter_vals(
+    int n_tasks,
+    const int* __restrict__ tasks,
+    const double2* __restrict__ vals,
+    double2* __restrict__ ztmp_batch) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_tasks) return;
+    const int packed = __ldg(&tasks[idx]);
+    const int task = packed / 441;
+    const int k = packed - task * 441;
+    ztmp_batch[static_cast<size_t>(task) * 442 + k] = vals[idx];
+}
+
 __device__ __forceinline__ void cinterp_quad_d(
     double x1, double2 y1,
     double x2, double2 y2,
@@ -4622,12 +4635,16 @@ int phagen_gpu_vxc_llmesh_vrel_continuum(
 
     const double a_hl = std::pow(4.0 / (9.0 * kPi), kOtVxc);
     const double sqr3 = static_cast<double>(std::sqrt(3.0f));
+    const bool has_fast_fp64 = (phagen_gpu_has_fast_fp64() == 1);
+    const bool use_vxc_compact = (phagen_vxc_compact_enabled() != 0);
     const bool use_fp64_vxc = (eff_prec == PHAGEN_PRECISION_DOUBLE) ||
                               (eff_prec == PHAGEN_PRECISION_MIXED && static_cast<size_t>(n_energies) * n_envs <= 16);
     const bool use_fp32_pipe = (eff_prec == PHAGEN_PRECISION_SINGLE);
     const bool fast_div = (eff_prec != PHAGEN_PRECISION_DOUBLE);
-    const bool use_vxc_cheb = (eff_prec != PHAGEN_PRECISION_SINGLE) && (irho != 0) && (nedhlp == 0) &&
-                              (phagen_vxc_cheb_should_use(n_envs) != 0);
+    const bool use_vxc_cheb = (irho != 0) && (nedhlp == 0) &&
+                              (phagen_vxc_cheb_should_use(n_envs) != 0) &&
+                              ((eff_prec != PHAGEN_PRECISION_SINGLE) ||
+                               (use_vxc_compact && static_cast<size_t>(n_energies) * n_envs >= 1500));
     const double cheb_umin = std::log(kVxcChebRsMin);
     const double cheb_umax = std::log(kVxcChebRsMax);
     const double cheb_h = (cheb_umax - cheb_umin) / static_cast<double>(kVxcChebPanels);
@@ -4699,13 +4716,18 @@ int phagen_gpu_vxc_llmesh_vrel_continuum(
             cur += align256(static_cast<size_t>(bne) * kVxcChebMaxRefine * kVxcChebSub * kVxcChebNodes * sizeof(double));
             cur += align256(static_cast<size_t>(bne) * kVxcChebMaxRefine * kVxcChebSub * sizeof(unsigned char));
         }
-        if (!use_fp64_vxc && irho != 0) {
+        constexpr size_t kVxcHostOffloadCap = 65536;
+        const bool alloc_compact = (irho != 0) && (!use_fp64_vxc || (use_vxc_cheb && use_vxc_compact));
+        if (alloc_compact) {
             const size_t max_pts = static_cast<size_t>(bne) * n_envs * 441;
             const size_t n_bins = static_cast<size_t>(bne) * 256;
             cur += align256(n_bins * sizeof(int)) * 2;
             cur += align256((n_bins + 1) * sizeof(int));
             cur += align256(sizeof(int));
             cur += align256(max_pts * sizeof(int)) * (use_fp32_pipe ? 1 : 2);
+            if (!has_fast_fp64 && !use_fp32_pipe && use_vxc_compact) {
+                cur += align256(std::min(max_pts, kVxcHostOffloadCap) * sizeof(double2));
+            }
         }
         cur += align256(static_cast<size_t>(bne) * n_envs * 442 * sizeof(double2));      // ztmp_batch
         const size_t elem_sz = use_fp32_pipe ? sizeof(float2) : sizeof(double2);
@@ -4745,6 +4767,7 @@ int phagen_gpu_vxc_llmesh_vrel_continuum(
     double2 *d_out_p = nullptr, *d_out_a = nullptr;
     int *d_bin_counts = nullptr, *d_bin_offsets = nullptr, *d_bin_cursor = nullptr;
     int *d_fp64_count = nullptr, *d_miss_tasks = nullptr, *d_fp64_tasks = nullptr;
+    double2 *d_miss_vals = nullptr;
     double *d_cheb_c = nullptr, *d_cheb_fc = nullptr;
     unsigned char *d_cheb_ok = nullptr, *d_cheb_fok = nullptr;
 
@@ -4779,7 +4802,9 @@ int phagen_gpu_vxc_llmesh_vrel_continuum(
         place_ptr(d_arena, cur, d_cheb_fc, static_cast<size_t>(batch_ne) * kVxcChebMaxRefine * kVxcChebSub * kVxcChebNodes * sizeof(double));
         place_ptr(d_arena, cur, d_cheb_fok, static_cast<size_t>(batch_ne) * kVxcChebMaxRefine * kVxcChebSub * sizeof(unsigned char));
     }
-    if (!use_fp64_vxc && irho != 0) {
+    constexpr size_t kVxcHostOffloadCap = 65536;
+    const bool alloc_compact = (irho != 0) && (!use_fp64_vxc || (use_vxc_cheb && use_vxc_compact));
+    if (alloc_compact) {
         const size_t max_pts = static_cast<size_t>(batch_ne) * n_envs * 441;
         const size_t n_bins = static_cast<size_t>(batch_ne) * 256;
         place_ptr(d_arena, cur, d_bin_counts, n_bins * sizeof(int));
@@ -4789,6 +4814,9 @@ int phagen_gpu_vxc_llmesh_vrel_continuum(
         place_ptr(d_arena, cur, d_miss_tasks, max_pts * sizeof(int));
         if (!use_fp32_pipe) {
             place_ptr(d_arena, cur, d_fp64_tasks, max_pts * sizeof(int));
+        }
+        if (!has_fast_fp64 && !use_fp32_pipe && use_vxc_compact) {
+            place_ptr(d_arena, cur, d_miss_vals, std::min(max_pts, kVxcHostOffloadCap) * sizeof(double2));
         }
     }
     place_ptr(d_arena, cur, d_ztmp, static_cast<size_t>(batch_ne) * n_envs * 442 * sizeof(double2));
@@ -4937,8 +4965,9 @@ int phagen_gpu_vxc_llmesh_vrel_continuum(
             }
         }
 
-        const bool use_direct_vxc = (irho == 0) || use_fp64_vxc ||
-                                    (use_fp32_pipe && static_cast<size_t>(bne) * n_envs <= 64);
+        const bool use_direct_vxc = (irho == 0) ||
+                                    (use_fp64_vxc && (!use_vxc_cheb || !use_vxc_compact)) ||
+                                    (use_fp32_pipe && !use_vxc_cheb && static_cast<size_t>(bne) * n_envs <= 64);
         if (use_direct_vxc) {
             const int direct_prec = use_fp64_vxc ? PHAGEN_PRECISION_DOUBLE : eff_prec;
             kernel_vxc<<<bne * n_envs, 256, 0, stream>>>(
@@ -4948,6 +4977,7 @@ int phagen_gpu_vxc_llmesh_vrel_continuum(
                 irho, imvhl, nedhlp, gamma_val, direct_prec, a_hl, sqr3, d_ztmp);
             if (!check_cuda(cudaGetLastError(), "kernel_vxc")) return -1;
         } else {
+            const int collect_prec = use_fp64_vxc ? PHAGEN_PRECISION_DOUBLE : eff_prec;
             const int n_bins = bne * 256;
             if (!check_cuda(cudaMemsetAsync(d_bin_counts, 0, static_cast<size_t>(n_bins) * sizeof(int), stream), "zero bin_counts")) {
                 return -1;
@@ -4956,7 +4986,7 @@ int phagen_gpu_vxc_llmesh_vrel_continuum(
                 bne, n_envs, n_species, d_env_sp, d_env_z, d_env_km, d_sp_ref_env,
                 d_sp_rad, d_vcoul, d_rsv, d_ref_re, d_ref_im, d_eken,
                 d_cheb_c, d_cheb_ok, d_cheb_fc, d_cheb_fok, cheb_umin, cheb_umax, cheb_inv_h,
-                imvhl, gamma_val, eff_prec, a_hl, sqr3,
+                imvhl, gamma_val, collect_prec, a_hl, sqr3,
                 d_ztmp, d_bin_counts);
             if (!check_cuda(cudaGetLastError(), "kernel_vxc_collect_count")) return -1;
 
@@ -4975,29 +5005,71 @@ int phagen_gpu_vxc_llmesh_vrel_continuum(
                     d_rsv, d_cheb_ok, d_cheb_fok, cheb_umin, cheb_umax, cheb_inv_h, d_bin_cursor, d_miss_tasks);
                 if (!check_cuda(cudaGetLastError(), "kernel_vxc_scatter")) return -1;
 
-                const int eval_blk = (h_total_misses + 63) / 64;
-                if (use_fp32_pipe) {
-                    kernel_vxc_eval_fp32<false><<<eval_blk, 64, 0, stream>>>(
-                        h_total_misses, n_envs, d_miss_tasks, d_env_sp, d_sp_rad, d_vcoul, d_rsv, d_eken,
-                        imvhl, nedhlp, gamma_val, a_hl, d_ztmp, d_fp64_count, d_fp64_tasks);
-                    if (!check_cuda(cudaGetLastError(), "kernel_vxc_eval_fp32_unguarded")) return -1;
-                } else {
-                    kernel_vxc_eval_fp32<true><<<eval_blk, 64, 0, stream>>>(
-                        h_total_misses, n_envs, d_miss_tasks, d_env_sp, d_sp_rad, d_vcoul, d_rsv, d_eken,
-                        imvhl, nedhlp, gamma_val, a_hl, d_ztmp, d_fp64_count, d_fp64_tasks);
-                    if (!check_cuda(cudaGetLastError(), "kernel_vxc_eval_fp32")) return -1;
-
-                    int h_fp64_cnt = 0;
-                    if (!check_cuda(cudaMemcpyAsync(&h_fp64_cnt, d_fp64_count, sizeof(int), cudaMemcpyDeviceToHost, stream), "cpy fp64_cnt") ||
-                        !check_cuda(cudaStreamSynchronize(stream), "sync fp64_cnt")) {
-                        return -1;
+                auto run_host_fp64_offload = [&](int cnt, const int* d_tasks_ptr) -> bool {
+                    const int chunk_cap = static_cast<int>(kVxcHostOffloadCap);
+                    const int buf_len = std::min(cnt, chunk_cap);
+                    std::vector<int> h_tasks(buf_len);
+                    std::vector<double> h_vals(static_cast<size_t>(buf_len) * 2);
+                    for (int off = 0; off < cnt; off += chunk_cap) {
+                        const int cur = std::min(chunk_cap, cnt - off);
+                        if (!check_cuda(cudaMemcpyAsync(h_tasks.data(), d_tasks_ptr + off, static_cast<size_t>(cur) * sizeof(int), cudaMemcpyDeviceToHost, stream), "cpy miss_tasks") ||
+                            !check_cuda(cudaStreamSynchronize(stream), "sync miss_tasks")) {
+                            return false;
+                        }
+                        phagen_host_eval_vxc_misses(
+                            cur, n_envs, h_tasks.data(), env_sp, sp_rad, vcoul_env, rs_vxc_env,
+                            h_eken.data() + ie0, imvhl, nedhlp, gamma_val, a_hl, sqr3, h_vals.data());
+                        if (!check_cuda(cudaMemcpyAsync(d_miss_vals, h_vals.data(), static_cast<size_t>(cur) * sizeof(double2), cudaMemcpyHostToDevice, stream), "cpy miss_vals")) {
+                            return false;
+                        }
+                        const int sblk = (cur + 255) / 256;
+                        kernel_vxc_scatter_vals<<<sblk, 256, 0, stream>>>(cur, d_tasks_ptr + off, d_miss_vals, d_ztmp);
+                        if (!check_cuda(cudaGetLastError(), "kernel_vxc_scatter_vals")) return false;
                     }
-                    if (h_fp64_cnt > 0) {
-                        const int f64_blk = (h_fp64_cnt + 63) / 64;
+                    return true;
+                };
+
+                if (use_fp64_vxc) {
+                    if (!has_fast_fp64 && use_vxc_compact && d_miss_vals &&
+                        h_total_misses >= 256) {
+                        if (!run_host_fp64_offload(h_total_misses, d_miss_tasks)) return -1;
+                    } else {
+                        const int f64_blk = (h_total_misses + 63) / 64;
                         kernel_vxc_eval_fp64<<<f64_blk, 64, 0, stream>>>(
-                            h_fp64_cnt, n_envs, d_fp64_tasks, d_env_sp, d_sp_rad, d_vcoul, d_rsv, d_eken,
+                            h_total_misses, n_envs, d_miss_tasks, d_env_sp, d_sp_rad, d_vcoul, d_rsv, d_eken,
                             imvhl, nedhlp, gamma_val, a_hl, sqr3, d_ztmp);
-                        if (!check_cuda(cudaGetLastError(), "kernel_vxc_eval_fp64")) return -1;
+                        if (!check_cuda(cudaGetLastError(), "kernel_vxc_eval_fp64_direct")) return -1;
+                    }
+                } else {
+                    const int eval_blk = (h_total_misses + 63) / 64;
+                    if (use_fp32_pipe) {
+                        kernel_vxc_eval_fp32<false><<<eval_blk, 64, 0, stream>>>(
+                            h_total_misses, n_envs, d_miss_tasks, d_env_sp, d_sp_rad, d_vcoul, d_rsv, d_eken,
+                            imvhl, nedhlp, gamma_val, a_hl, d_ztmp, d_fp64_count, d_fp64_tasks);
+                        if (!check_cuda(cudaGetLastError(), "kernel_vxc_eval_fp32_unguarded")) return -1;
+                    } else {
+                        kernel_vxc_eval_fp32<true><<<eval_blk, 64, 0, stream>>>(
+                            h_total_misses, n_envs, d_miss_tasks, d_env_sp, d_sp_rad, d_vcoul, d_rsv, d_eken,
+                            imvhl, nedhlp, gamma_val, a_hl, d_ztmp, d_fp64_count, d_fp64_tasks);
+                        if (!check_cuda(cudaGetLastError(), "kernel_vxc_eval_fp32")) return -1;
+
+                        int h_fp64_cnt = 0;
+                        if (!check_cuda(cudaMemcpyAsync(&h_fp64_cnt, d_fp64_count, sizeof(int), cudaMemcpyDeviceToHost, stream), "cpy fp64_cnt") ||
+                            !check_cuda(cudaStreamSynchronize(stream), "sync fp64_cnt")) {
+                            return -1;
+                        }
+                        if (h_fp64_cnt > 0) {
+                            if (!has_fast_fp64 && use_vxc_compact && d_miss_vals &&
+                                h_fp64_cnt >= 2048) {
+                                if (!run_host_fp64_offload(h_fp64_cnt, d_fp64_tasks)) return -1;
+                            } else {
+                                const int f64_blk = (h_fp64_cnt + 63) / 64;
+                                kernel_vxc_eval_fp64<<<f64_blk, 64, 0, stream>>>(
+                                    h_fp64_cnt, n_envs, d_fp64_tasks, d_env_sp, d_sp_rad, d_vcoul, d_rsv, d_eken,
+                                    imvhl, nedhlp, gamma_val, a_hl, sqr3, d_ztmp);
+                                if (!check_cuda(cudaGetLastError(), "kernel_vxc_eval_fp64")) return -1;
+                            }
+                        }
                     }
                 }
             }
